@@ -114,7 +114,7 @@ async def evaluate_and_execute_alert(
                                      cex_cache=cex_cache, ca_cache=ca_cache)
         if not guard.ok:
             log.info("BLOCKED %s (%s %s): %s", alert.symbol, alert.chain_slug, alert.token_ca, guard.reason)
-            if notify:
+            if notify and not guard.reason.startswith("미검증/사칭 CA"):
                 await send_alert(format_report(alert, "🛑", f"차단 — {guard.reason}", cfg), cfg, client, http_client)
             return
 
