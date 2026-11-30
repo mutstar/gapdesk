@@ -282,6 +282,7 @@ async def evaluate_alert(
     liquidity_fn: Callable[..., Any] = check_pool_liquidity,
     cex_fn: Callable[..., Any] | None = None,
     cex_cache: CexPriceCache | None = None,
+    ca_cache: Any = None,
 ) -> GuardrailResult:
     if alert.chain_id not in cfg.allowed_chains or alert.chain_id not in EVM_CHAINS:
         return GuardrailResult(False, f"미지원 체인 ({alert.chain_slug}/{alert.chain_id})")
@@ -295,6 +296,9 @@ async def evaluate_alert(
         return GuardrailResult(False, "블랙리스트 토큰")
     if cfg.allowlist and alert.token_ca not in cfg.allowlist:
         return GuardrailResult(False, "화이트리스트 미등록 토큰")
+    if (cfg.require_verified_ca and ca_cache is not None and ca_cache.is_ready()
+            and not ca_cache.is_verified(alert.chain_id, alert.token_ca)):
+        return GuardrailResult(False, "미검증/사칭 CA 토큰 (공식 거래소·LI.FI 목록 미등록)")
 
     limit_err = state.check_limits(alert.chain_id, alert.token_ca, cfg)
     if limit_err:

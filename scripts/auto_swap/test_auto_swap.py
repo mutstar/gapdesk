@@ -1,10 +1,13 @@
 import asyncio
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import httpx
 
+from scripts.auto_swap.ca_cache import VerifiedCaCache
 from scripts.auto_swap.config import BotConfig, LIFI_DIAMOND
 from scripts.auto_swap.guardrails import RiskState, check_cex_reference, check_pool_liquidity, evaluate_alert
 from scripts.auto_swap.parser import parse_ingchat_spike_message
@@ -65,6 +68,29 @@ def fake_quote(to_amount_min: str, gas_usd: float = 0.25):
 
 
 class AutoSwapTests(unittest.TestCase):
+    def test_namesake_rejected_before_remote_checks(self):
+        alert = parse_ingchat_spike_message(REAL_ACE_MSG)[0]
+        namesake = replace(alert, token_ca="0x" + "ab" * 20)
+        cache = VerifiedCaCache()
+        cache.verified.update({(56, alert.token_ca), (1, namesake.token_ca)})
+        quote = AsyncMock(return_value=fake_quote(str(50 * 10**18)))
+        supply = AsyncMock(return_value=None)
+        liquidity = AsyncMock(return_value=(None, 50000.0))
+        cex = AsyncMock(return_value=(None, "Gate", 1.1, 10.0))
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = BotConfig(tg_api_id=1, tg_api_hash="x")
+            state = RiskState(Path(tmp) / "state.json")
+            checks = dict(ca_cache=cache, quote_fn=quote, supply_fn=supply, liquidity_fn=liquidity, cex_fn=cex)
+            blocked = asyncio.run(evaluate_alert(namesake, cfg, state, **checks))
+            self.assertFalse(blocked.ok)
+            self.assertEqual(blocked.reason, "미검증/사칭 CA 토큰 (공식 거래소·LI.FI 목록 미등록)")
+            for check in (quote, supply, liquidity, cex):
+                check.assert_not_called()
+            passed = asyncio.run(evaluate_alert(alert, cfg, state, **checks))
+            self.assertTrue(passed.ok, passed.reason)
+            self.assertEqual(quote.await_count, 2)
+            supply.assert_awaited_once()
+
     def test_parser_extracts_evm_and_skips_solana_and_cex(self):
         alerts = parse_ingchat_spike_message(REAL_ACE_MSG)
         self.assertEqual(len(alerts), 1)

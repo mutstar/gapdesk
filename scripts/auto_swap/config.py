@@ -133,6 +133,7 @@ class BotConfig:
 
     ws_enabled: bool = True
     ws_urls: dict[int, str] = field(default_factory=lambda: DEFAULT_WS_URLS.copy())
+    require_verified_ca: bool = True
 
     def read_rpc(self, chain_id: int) -> str:
         return self.rpc_overrides.get(chain_id) or EVM_CHAINS[chain_id].rpc
@@ -171,6 +172,7 @@ class BotConfig:
             max_drop_pct=float(os.getenv("AUTO_SWAP_MAX_DROP_PCT", "97")),
             min_pool_liquidity_usd=float(os.getenv("AUTO_SWAP_MIN_LIQUIDITY_USD", "20000")),
             require_cex_listing=os.getenv("AUTO_SWAP_REQUIRE_CEX", "1") != "0",
+            require_verified_ca=os.getenv("AUTO_SWAP_REQUIRE_VERIFIED_CA", "1") != "0",
             min_cex_premium_pct=float(os.getenv("AUTO_SWAP_MIN_CEX_PREMIUM_PCT", "10")),
             allowed_windows=windows,
             allowed_chains=chains,

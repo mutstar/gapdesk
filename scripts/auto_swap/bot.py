@@ -15,6 +15,7 @@ import time
 import httpx
 from telethon import TelegramClient, events
 
+from .ca_cache import VerifiedCaCache
 from .cex_cache import CexPriceCache
 from .config import BotConfig, EVM_CHAINS, INGCHAT_ID, PACHEPOT_BOT_ID
 from .executor import (
@@ -93,21 +94,24 @@ async def handle_message(
     client: TelegramClient,
     notify: bool = True,
     cex_cache: CexPriceCache | None = None,
+    ca_cache: VerifiedCaCache | None = None,
 ) -> None:
     for alert in parse_ingchat_spike_message(text):
-        await evaluate_and_execute_alert(alert, cfg, state, positions, http_client, client, cex_cache, notify)
+        await evaluate_and_execute_alert(alert, cfg, state, positions, http_client, client, cex_cache, notify,
+                                         ca_cache=ca_cache)
 
 
 async def evaluate_and_execute_alert(
     alert: SpikeAlert, cfg: BotConfig, state: RiskState, positions: PositionStore,
     http_client: httpx.AsyncClient, client: TelegramClient, cex_cache: CexPriceCache | None,
     notify: bool = True,
+    ca_cache: VerifiedCaCache | None = None,
 ) -> None:
     wallet = wallet_address_from_key(cfg.private_key)
     # Keep limit checks and trade recording atomic across both live feeds.
     async with state.execution_lock:
         guard = await evaluate_alert(alert, cfg, state, wallet_address=wallet, http_client=http_client,
-                                     cex_cache=cex_cache)
+                                     cex_cache=cex_cache, ca_cache=ca_cache)
         if not guard.ok:
             log.info("BLOCKED %s (%s %s): %s", alert.symbol, alert.chain_slug, alert.token_ca, guard.reason)
             if notify:
@@ -263,7 +267,9 @@ async def run(replay: int = 0) -> None:
         raise RuntimeError("Telethon 세션이 인증되지 않았습니다. 먼저 텔레그램 로그인을 완료해 주세요.")
 
     async with httpx.AsyncClient() as http_client:
-        tasks = []
+        ca_cache = VerifiedCaCache(cfg.allowed_chains)
+        await ca_cache.refresh_once()
+        tasks = [asyncio.create_task(ca_cache.run_forever())]
         cache = CexPriceCache(client=http_client) if cfg.require_cex_listing else None
         if cache is not None:
             tasks.append(asyncio.create_task(cache.run_forever()))
@@ -272,14 +278,15 @@ async def run(replay: int = 0) -> None:
                 msgs = await client.get_messages(INGCHAT_ID, from_user=PACHEPOT_BOT_ID, limit=replay)
                 for m in reversed(msgs):
                     await handle_message(m.text or "", cfg, state, positions, http_client, client,
-                                         notify=False, cex_cache=cache)
+                                         notify=False, cex_cache=cache, ca_cache=ca_cache)
                 await client.disconnect()
                 return
 
             # Strictly read-only listener on Ingchat; never sends any message to Ingchat or @pachepot_bot.
             @client.on(events.NewMessage(chats=[INGCHAT_ID], from_users=[PACHEPOT_BOT_ID]))
             async def on_alert(event: events.NewMessage.Event) -> None:
-                await handle_message(event.raw_text or "", cfg, state, positions, http_client, client, cex_cache=cache)
+                await handle_message(event.raw_text or "", cfg, state, positions, http_client, client,
+                                     cex_cache=cache, ca_cache=ca_cache)
 
             # Manual control via user's own Saved Messages (/pos, /sell).
             @client.on(events.NewMessage(chats=["me"], outgoing=True))
@@ -290,7 +297,8 @@ async def run(replay: int = 0) -> None:
 
             if cfg.ws_enabled:
                 async def on_swap(alert: SpikeAlert) -> None:
-                    await evaluate_and_execute_alert(alert, cfg, state, positions, http_client, client, cache)
+                    await evaluate_and_execute_alert(alert, cfg, state, positions, http_client, client, cache,
+                                                     ca_cache=ca_cache)
 
                 tasks.append(asyncio.create_task(watch_swaps(cfg, on_swap)))
             if cfg.auto_sell_enabled:
