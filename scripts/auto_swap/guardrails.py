@@ -38,6 +38,7 @@ class GuardrailResult:
     cex_venue: str | None = None
     cex_price: float | None = None
     cex_premium_pct: float | None = None
+    exploit_mode: bool = False
 
 
 class RiskState:
@@ -265,9 +266,13 @@ async def fetch_lifi_quote(
     return q
 
 
-def estimate_gas_usd(quote: dict[str, Any]) -> float:
+def estimate_gas_usd(quote: dict[str, Any], strict: bool = False) -> float:
     est = quote.get("estimate") or {}
     costs = list(est.get("gasCosts") or []) + [f for f in (est.get("feeCosts") or []) if f.get("included") is not True]
+    if strict and (not est.get("gasCosts") or any(
+        c.get("amountUSD") in (None, "") or not 0 <= float(c["amountUSD"]) < math.inf for c in costs
+    )):
+        raise ValueError("가스비 USD 견적 미확인")
     return sum(float(c.get("amountUSD") or 0.0) for c in costs)
 
 
@@ -310,23 +315,31 @@ async def evaluate_alert(
     if alert.token_ca in {chain.usdc, chain.usdt}:
         return GuardrailResult(False, "기준 스테이블코인 자체는 스왑 제외")
 
+    exploit_mode = (cfg.exploit_drop_pct > 0 and alert.change_pct <= -abs(cfg.exploit_drop_pct)
+                    and ca_cache is not None and ca_cache.is_ready()
+                    and ca_cache.is_verified(alert.chain_id, alert.token_ca))
     own_client = http_client is None
     client = http_client or httpx.AsyncClient()
     try:
         buy_atomic = to_atomic(cfg.buy_usdc, pay_decimals)
-        if supply_fn is None:
-            supply_fn = partial(check_supply_inflation, rpc_url=cfg.read_rpc(alert.chain_id))
-        checks = [
-            supply_fn(client, alert.chain_id, alert.token_ca, cfg.max_supply_inflation_pct, state),
-            quote_fn(client, alert.chain_id, pay_token, alert.token_ca, buy_atomic, wallet_address, cfg.max_slippage),
-        ]
-        if cfg.min_pool_liquidity_usd > 0:
-            checks.append(liquidity_fn(client, alert.chain_id, alert.token_ca, cfg.min_pool_liquidity_usd))
-        supply_err, buy_q, *liquidity = await asyncio.gather(*checks, return_exceptions=True)
-        if isinstance(supply_err, BaseException):
-            return GuardrailResult(False, f"토큰 공급량 검증 실패 ({supply_err})")
-        if supply_err:
-            return GuardrailResult(False, supply_err)
+        buy_request = quote_fn(client, alert.chain_id, pay_token, alert.token_ca, buy_atomic, wallet_address, cfg.max_slippage)
+        liquidity = []
+        if exploit_mode:
+            buy_q, = await asyncio.gather(buy_request, return_exceptions=True)
+        else:
+            if supply_fn is None:
+                supply_fn = partial(check_supply_inflation, rpc_url=cfg.read_rpc(alert.chain_id))
+            checks = [
+                supply_fn(client, alert.chain_id, alert.token_ca, cfg.max_supply_inflation_pct, state),
+                buy_request,
+            ]
+            if cfg.min_pool_liquidity_usd > 0:
+                checks.append(liquidity_fn(client, alert.chain_id, alert.token_ca, cfg.min_pool_liquidity_usd))
+            supply_err, buy_q, *liquidity = await asyncio.gather(*checks, return_exceptions=True)
+            if isinstance(supply_err, BaseException):
+                return GuardrailResult(False, f"토큰 공급량 검증 실패 ({supply_err})")
+            if supply_err:
+                return GuardrailResult(False, supply_err)
 
         result = GuardrailResult(False, "")
         if liquidity:
@@ -342,19 +355,19 @@ async def evaluate_alert(
             token_min_out = int(buy_q["estimate"]["toAmountMin"])
             if token_min_out <= 0:
                 raise ValueError("최소 수령량이 0 이하")
-            gas_usd = estimate_gas_usd(buy_q)
+            gas_usd = estimate_gas_usd(buy_q, strict=exploit_mode)
         except (KeyError, ValueError, TypeError, AttributeError) as exc:
             return replace(result, reason=f"매수 견적 실패 ({exc})")
 
         result.buy_gas_usd = gas_usd
-        if gas_usd > cfg.max_gas_usd:
+        if not 0 <= gas_usd <= cfg.max_gas_usd:
             return replace(result, reason=f"가스비 초과 (${gas_usd:.2f} > ${cfg.max_gas_usd:.2f})")
 
-        checks = [
+        checks = [] if exploit_mode else [
             quote_fn(client, alert.chain_id, alert.token_ca, pay_token, str(token_min_out),
                      wallet_address, cfg.max_slippage),
         ]
-        if cfg.require_cex_listing:
+        if cfg.require_cex_listing or exploit_mode:
             if cex_fn is None:
                 cex_fn = partial(check_cex_reference, cache=cex_cache)
             try:
@@ -366,7 +379,21 @@ async def evaluate_alert(
             except (AttributeError, ValueError, TypeError, OverflowError):
                 dex_buy_price_usd = alert.reported_price
             checks.append(cex_fn(client, alert.symbol, dex_buy_price_usd, cfg.min_cex_premium_pct))
-        sell_q, *cex = await asyncio.gather(*checks, return_exceptions=True)
+        results = await asyncio.gather(*checks, return_exceptions=True)
+        cex = results if exploit_mode else results[1:]
+        if cex:
+            if isinstance(cex[0], BaseException):
+                return replace(result, reason=f"CEX 조회 실패 ({cex[0]})")
+            cex_err, result.cex_venue, result.cex_price, result.cex_premium_pct = cex[0]
+            if cex_err:
+                return replace(result, reason=cex_err)
+        if exploit_mode:
+            premium = result.cex_premium_pct
+            if not result.cex_venue or premium is None or not math.isfinite(premium) or not premium >= cfg.min_cex_premium_pct:
+                return replace(result, reason="주요 CEX 프리미엄 미확인")
+            return replace(result, ok=True, reason="공식 CA 해킹/급락 패스트트랙 통과", exploit_mode=True)
+
+        sell_q = results[0]
         if isinstance(sell_q, BaseException):
             return replace(result, reason=f"허니팟/매도 유동성 불가 ({sell_q})", roundtrip_ratio=0.0)
 
@@ -374,12 +401,6 @@ async def evaluate_alert(
         sell_back_usd = int(sell_q["estimate"]["toAmountMin"]) / (10 ** pay_decimals)
         ratio = sell_back_usd / cfg.buy_usdc if cfg.buy_usdc > 0 else 0.0
         result.roundtrip_ratio = ratio
-        if cex:
-            if isinstance(cex[0], BaseException):
-                return replace(result, reason=f"CEX 조회 실패 ({cex[0]})")
-            cex_err, result.cex_venue, result.cex_price, result.cex_premium_pct = cex[0]
-            if cex_err:
-                return replace(result, reason=cex_err)
         if ratio < cfg.min_roundtrip_ratio:
             return replace(
                 result, reason=f"왕복 회수율 부족 ({ratio * 100:.1f}% < {cfg.min_roundtrip_ratio * 100:.1f}% · 전송세/유동성 고갈 의심)",

@@ -19,7 +19,7 @@ from eth_account import Account
 from web3 import Web3
 
 from .config import BotConfig, EVM_CHAINS, LIFI_DIAMOND, NATIVE_TOKEN
-from .guardrails import GuardrailResult, RiskState, fetch_lifi_quote, to_atomic
+from .guardrails import GuardrailResult, RiskState, estimate_gas_usd, fetch_lifi_quote, to_atomic
 from .parser import SpikeAlert
 from .positions import Position
 
@@ -44,6 +44,7 @@ class ExecutionResult:
     approve_tx_hash: str | None = None
     explorer_url: str | None = None
     cross_chain: bool = False
+    received_usd: float = 0.0
 
 
 def wallet_address_from_key(private_key: str) -> str:
@@ -70,6 +71,7 @@ def _send_lifi_tx(
     spend_atomic: int,
     quote: dict[str, Any],
     cfg: BotConfig,
+    receipt_logs: list | None = None,
 ) -> tuple[bool, str, str | None, str | None]:
     """Approve ERC-20 if needed, eth_call simulate, sign & broadcast a LI.FI Diamond tx."""
     tx_req = quote.get("transactionRequest") or {}
@@ -133,6 +135,8 @@ def _send_lifi_tx(
     tx_bytes = tx_w3.eth.send_raw_transaction(signed.raw_transaction)
     tx_hash = tx_bytes.hex()
     receipt = w3.eth.wait_for_transaction_receipt(tx_bytes, timeout=90)
+    if receipt_logs is not None:
+        receipt_logs.extend(receipt.logs)
     ok = receipt.status == 1
     return ok, ("체결 완료" if ok else "온체인 리버트"), tx_hash, approve_hash
 
@@ -253,6 +257,14 @@ def _execute_sync(
             slippage=cfg.max_slippage,
             from_amount_for_gas=hub_gas_atomic,
         ))
+        if guard.exploit_mode:
+            if not 0 <= estimate_gas_usd(xquote, strict=True) <= cfg.max_gas_usd:
+                return ExecutionResult(False, False, "크로스체인 가스비 초과", cross_chain=True)
+            decimals = int(xquote["action"]["toToken"]["decimals"])
+            quantity = int(xquote["estimate"]["toAmountMin"]) / 10**decimals
+            premium = ((guard.cex_price or 0) * quantity / cfg.buy_usdc - 1) * 100
+            if not premium >= cfg.min_cex_premium_pct:
+                return ExecutionResult(False, False, "크로스체인 CEX 프리미엄 부족", cross_chain=True)
     except Exception as exc:
         return ExecutionResult(False, False, f"BSC USDT 크로스체인(+가스충전) 견적 실패: {exc}", cross_chain=True)
 
@@ -389,15 +401,27 @@ def _sell_position_sync(
         except Exception as exc:
             return ExecutionResult(False, False, f"매도 견적 실패: {exc}")
 
-    ok, status, tx_hash, app_hash = _send_lifi_tx(w3, acct, pos.chain_id, pos.token_ca, sell_atomic, quote, cfg)
+    receipt_logs = []
+    ok, status, tx_hash, app_hash = _send_lifi_tx(
+        w3, acct, pos.chain_id, pos.token_ca, sell_atomic, quote, cfg, receipt_logs
+    )
+    transfer = Web3.keccak(text="Transfer(address,address,uint256)")
+    recipient = bytes.fromhex(acct.address[2:])
+    received_atomic = sum(
+        int.from_bytes(event["data"], "big")
+        for event in receipt_logs
+        if event["address"].lower() == pos.pay_token.lower() and len(event["topics"]) == 3
+        and event["topics"][0] == transfer and event["topics"][2][-20:] == recipient
+    )
+    received_usd = received_atomic / 10**pos.pay_decimals
     exp = f"{chain.explorer}/tx/{tx_hash if tx_hash and tx_hash.startswith('0x') else '0x' + (tx_hash or '')}" if tx_hash else None
     out_usd = int(quote["estimate"]["toAmountMin"]) / (10 ** pos.pay_decimals)
     _append_log(cfg, {
         "ts": int(time.time()), "mode": "live_sell", "ok": ok, "symbol": pos.symbol,
         "chain_id": pos.chain_id, "token_ca": pos.token_ca, "ratio": sell_ratio,
-        "min_out_usd": out_usd, "reason": reason, "tx_hash": tx_hash, "approve_tx_hash": app_hash, "explorer": exp,
+        "received_usd": received_usd, "min_out_usd": out_usd, "reason": reason, "tx_hash": tx_hash, "approve_tx_hash": app_hash, "explorer": exp,
     })
-    return ExecutionResult(ok, False, f"{int(sell_ratio * 100)}% 매도 {status} (예상 수령 ${out_usd:.2f})", tx_hash, app_hash, exp)
+    return ExecutionResult(ok, False, f"{int(sell_ratio * 100)}% 매도 {status} (수령 ${received_usd:.2f})", tx_hash, app_hash, exp, received_usd=received_usd)
 
 
 async def quote_position_value(pos: Position, cfg: BotConfig) -> tuple[int, float, dict[str, Any] | None]:

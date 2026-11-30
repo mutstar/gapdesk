@@ -12,6 +12,7 @@ from scripts.auto_swap.config import BotConfig, LIFI_DIAMOND
 from scripts.auto_swap.guardrails import RiskState, check_cex_reference, check_pool_liquidity, evaluate_alert
 from scripts.auto_swap.parser import parse_ingchat_spike_message
 from scripts.auto_swap.positions import Position, decide_exit
+from scripts.auto_swap.ws_watcher import decode_v2_sync_ratio, decode_v3_sqrt_ratio
 
 REAL_ACE_MSG = """**📉 Spike Alert**
 
@@ -68,6 +69,17 @@ def fake_quote(to_amount_min: str, gas_usd: float = 0.25):
 
 
 class AutoSwapTests(unittest.TestCase):
+    def test_v2_sync_reserve_ratio(self):
+        self.assertEqual(decode_v2_sync_ratio(f"0x{8:064x}{2:064x}"), 0.25)
+        for reserves in ((0, 2), (8, 0)):
+            with self.subTest(reserves=reserves), self.assertRaises(ValueError):
+                decode_v2_sync_ratio("0x" + "".join(f"{r:064x}" for r in reserves))
+
+    def test_v4_swap_uses_third_word_for_sqrt_price(self):
+        words = (2**256 - 1, 17, 3 * 2**95, 1000, 1, 3000)
+        data = "0x" + "".join(f"{word:064x}" for word in words)
+        self.assertEqual(decode_v3_sqrt_ratio(data), 2.25)
+
     def test_namesake_rejected_before_remote_checks(self):
         alert = parse_ingchat_spike_message(REAL_ACE_MSG)[0]
         namesake = replace(alert, token_ca="0x" + "ab" * 20)
@@ -235,6 +247,29 @@ class AutoSwapTests(unittest.TestCase):
 
 
 class PreflightTests(unittest.IsolatedAsyncioTestCase):
+    async def test_exploit_fast_track_requires_verified_ca_when_sell_unavailable(self):
+        alert = replace(parse_ingchat_spike_message(REAL_ACE_MSG)[0], change_pct=-99.95)
+        cache = VerifiedCaCache()
+        cache.verified.add((alert.chain_id, alert.token_ca))
+        quote = AsyncMock(side_effect=[fake_quote(str(100 * 10**18), 15.63), ValueError("SELL: n/a")])
+        checks = dict(ca_cache=cache, quote_fn=quote, cex_fn=AsyncMock(return_value=(None, "Gate", 1.0, 100.0)))
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = BotConfig(1, "x", state_file=Path(tmp) / "state.json")
+            state = RiskState(cfg.state_file)
+            unknown = replace(alert, token_ca="0x" + "ab" * 20)
+            blocked = await evaluate_alert(unknown, cfg, state, **checks)
+            self.assertFalse(blocked.ok)
+            self.assertFalse(blocked.exploit_mode)
+            self.assertIn("미검증", blocked.reason)
+            quote.assert_not_awaited()
+
+            result = await evaluate_alert(alert, cfg, state, **checks)
+            self.assertTrue(result.ok, result.reason)
+            self.assertTrue(result.exploit_mode)
+            self.assertEqual(result.buy_gas_usd, 15.63)
+            self.assertIsNone(result.sell_quote)
+            quote.assert_awaited_once()
+
     async def test_liquidity_uses_largest_same_chain_pool_and_fails_closed(self):
         pairs = [
             {"chainId": "ethereum", "liquidity": {"usd": 100000}},

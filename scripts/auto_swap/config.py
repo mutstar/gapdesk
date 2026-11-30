@@ -13,7 +13,14 @@ PACHEPOT_BOT_ID = 6589745182
 FLASHBOTS_FAST_RPC = "https://rpc.flashbots.net/fast"
 
 
-DEFAULT_WS_URLS = {56: "wss://bsc-rpc.publicnode.com", 1: "wss://ethereum-rpc.publicnode.com"}
+DEFAULT_WS_URLS = {
+    56: "wss://bsc-rpc.publicnode.com",
+    1: "wss://ethereum-rpc.publicnode.com",
+    8453: "wss://base-rpc.publicnode.com",
+    42161: "wss://arbitrum-one-rpc.publicnode.com",
+    10: "wss://optimism-rpc.publicnode.com",
+    137: "wss://polygon-bor-rpc.publicnode.com",
+}
 
 
 @dataclass(frozen=True)
@@ -100,7 +107,7 @@ class BotConfig:
     allowed_windows: tuple[str, ...] = ("1min",)
     allowed_chains: tuple[int, ...] = (56, 1, 8453, 42161, 10, 137)
     max_slippage: float = 0.02
-    max_gas_usd: float = 5.0
+    max_gas_usd: float = 20.0
     min_roundtrip_ratio: float = 0.70
     max_supply_inflation_pct: float = 1.0
     funding_chain_id: int = 56
@@ -123,7 +130,7 @@ class BotConfig:
     state_file: Path = field(default_factory=lambda: RUNTIME_DIR / "auto-swap-state.json")
     positions_file: Path = field(default_factory=lambda: RUNTIME_DIR / "auto-swap-positions.json")
     trade_log: Path = field(default_factory=lambda: RUNTIME_DIR / "auto-swap-trades.jsonl")
-    max_drop_pct: float = 97.0
+    max_drop_pct: float = 99.99
     min_pool_liquidity_usd: float = 20000.0
     require_cex_listing: bool = True
     min_cex_premium_pct: float = 10.0
@@ -134,6 +141,7 @@ class BotConfig:
     ws_enabled: bool = True
     ws_urls: dict[int, str] = field(default_factory=lambda: DEFAULT_WS_URLS.copy())
     require_verified_ca: bool = True
+    exploit_drop_pct: float = 90.0
 
     def read_rpc(self, chain_id: int) -> str:
         return self.rpc_overrides.get(chain_id) or EVM_CHAINS[chain_id].rpc
@@ -169,7 +177,8 @@ class BotConfig:
             max_daily_trades=int(os.getenv("AUTO_SWAP_MAX_DAILY_TRADES", "5")),
             token_cooldown_sec=int(os.getenv("AUTO_SWAP_COOLDOWN_SEC", "1800")),
             min_drop_pct=float(os.getenv("AUTO_SWAP_MIN_DROP_PCT", "50")),
-            max_drop_pct=float(os.getenv("AUTO_SWAP_MAX_DROP_PCT", "97")),
+            max_drop_pct=float(os.getenv("AUTO_SWAP_MAX_DROP_PCT", "99.99")),
+            exploit_drop_pct=float(os.getenv("AUTO_SWAP_EXPLOIT_DROP_PCT", "90")),
             min_pool_liquidity_usd=float(os.getenv("AUTO_SWAP_MIN_LIQUIDITY_USD", "20000")),
             require_cex_listing=os.getenv("AUTO_SWAP_REQUIRE_CEX", "1") != "0",
             require_verified_ca=os.getenv("AUTO_SWAP_REQUIRE_VERIFIED_CA", "1") != "0",
@@ -177,7 +186,7 @@ class BotConfig:
             allowed_windows=windows,
             allowed_chains=chains,
             max_slippage=float(os.getenv("AUTO_SWAP_MAX_SLIPPAGE", "0.02")),
-            max_gas_usd=float(os.getenv("AUTO_SWAP_MAX_GAS_USD", "5")),
+            max_gas_usd=float(os.getenv("AUTO_SWAP_MAX_GAS_USD", "20")),
             gas_multiplier=float(os.getenv("AUTO_SWAP_GAS_MULTIPLIER", "1.5")),
             ws_enabled=os.getenv("AUTO_SWAP_WS_ENABLED", "1") != "0",
             ws_urls={cid: os.getenv(f"AUTO_SWAP_WS_{cid}") or url for cid, url in DEFAULT_WS_URLS.items()},

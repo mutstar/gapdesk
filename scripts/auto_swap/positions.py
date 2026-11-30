@@ -1,6 +1,7 @@
 """Durable position tracking and split-TP + trailing-stop + SL/time-stop exit engine."""
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from dataclasses import asdict, dataclass
@@ -26,6 +27,8 @@ class Position:
     last_value_usd: float | None = None
     last_checked_at: float = 0.0
     closed: bool = False
+    manual_only: bool = False
+    realized_usd: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -40,6 +43,7 @@ class ExitDecision:
 
 class PositionStore:
     def __init__(self, path: Path):
+        self.sell_lock = asyncio.Lock()
         self.path = path
         self.positions: dict[str, Position] = self._load()
 

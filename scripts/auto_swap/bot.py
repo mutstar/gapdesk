@@ -120,6 +120,8 @@ async def evaluate_and_execute_alert(
 
         res = await execute_swap(alert, guard, cfg, state)
         rt = f"왕복 회수율 {(guard.roundtrip_ratio or 0) * 100:.1f}% · 예상 가스 ${guard.buy_gas_usd or 0:.2f}"
+        if guard.exploit_mode:
+            rt = f"{guard.reason} · 예상 가스 ${guard.buy_gas_usd:.2f}"
         if res.dry_run:
             log.info("DRY-RUN PASS %s (%s): %s", alert.symbol, alert.token_ca, rt)
             if notify:
@@ -139,11 +141,14 @@ async def evaluate_and_execute_alert(
                 cost_usd=cfg.buy_usdc,
                 remaining_cost_usd=cfg.buy_usdc,
                 opened_at=time.time(),
+                manual_only=guard.exploit_mode,
             ))
             log.info("EXECUTED %s (%s): %s", alert.symbol, alert.token_ca, res.explorer_url)
             if notify:
+                summary = ("🚨 해킹/초급락 패스트트랙 매수 완료 (자동 손절 꺼짐 · /sell 또는 CEX/브릿지 직접 청산)"
+                           if guard.exploit_mode else f"{res.status} ({cfg.buy_usdc} USD)")
                 await send_alert(
-                    format_report(alert, "✅", f"{res.status} ({cfg.buy_usdc} USD)", cfg, f"{rt}\n{res.explorer_url or ''}"),
+                    format_report(alert, "✅", summary, cfg, f"{rt}\n{res.explorer_url or ''}"),
                     cfg, client, http_client,
                 )
         else:
@@ -152,51 +157,65 @@ async def evaluate_and_execute_alert(
                 await send_alert(format_report(alert, "⚠️", f"실행 실패 — {res.status}", cfg, rt), cfg, client, http_client)
 
 
+def record_sale(positions: PositionStore, pos: Position, ratio: float, received_usd: float, reason: str) -> str:
+    pos.realized_usd += received_usd
+    if ratio < 0.999:
+        positions.mark_partial_tp(pos.id, ratio)
+        return ""
+    positions.close(pos.id)
+    pnl = pos.realized_usd - pos.cost_usd
+    pct = f"{100 * pnl / pos.cost_usd:+.2f}%" if pos.cost_usd > 0 else "—"
+    return (
+        f"[청산 완료] {pos.symbol} · {EVM_CHAINS[pos.chain_id].name}\n"
+        f"매수 원금 ${pos.cost_usd:,.2f}\n누적 수령 ${pos.realized_usd:,.2f}\n"
+        f"최종 순손익 ${pnl:+,.2f} ({pct})\n매도 사유 {reason}"
+    )
+
+
 async def position_monitor_loop(cfg: BotConfig, positions: PositionStore, client: TelegramClient) -> None:
     """Poll open positions every sell_poll_sec and trigger partial TP / trailing stop / SL / time stop."""
     while True:
         try:
             open_list = positions.open_positions()
             for pos in open_list:
-                try:
-                    bal, val_usd, sell_q = await quote_position_value(pos, cfg)
-                except Exception as exc:
-                    log.debug("Position quote error %s: %s", pos.symbol, exc)
-                    continue
-                now = time.time()
-                if bal <= 0:
-                    # Wait at least 90s for cross-chain bridge delivery before assuming empty.
-                    if now - pos.opened_at > 90:
-                        positions.close(pos.id)
-                    continue
+                async with positions.sell_lock:
+                    if pos.closed or (not cfg.auto_sell_enabled and not pos.manual_only):
+                        continue
+                    try:
+                        bal, val_usd, sell_q = await quote_position_value(pos, cfg)
+                    except Exception as exc:
+                        log.debug("Position quote error %s: %s", pos.symbol, exc)
+                        continue
+                    now = time.time()
+                    if bal <= 0:
+                        # Wait at least 90s for cross-chain bridge delivery before assuming empty.
+                        if now - pos.opened_at > 90:
+                            positions.close(pos.id)
+                        continue
 
-                decision = decide_exit(pos, val_usd, cfg, now=now)
-                pos.peak_pnl_pct = decision.peak_pnl_pct
-                pos.last_pnl_pct = decision.pnl_pct
-                pos.last_value_usd = val_usd
-                pos.last_checked_at = now
-                positions.save()
+                    decision = decide_exit(pos, val_usd, cfg, now=now)
+                    pos.peak_pnl_pct = decision.peak_pnl_pct
+                    pos.last_pnl_pct = decision.pnl_pct
+                    pos.last_value_usd = val_usd
+                    pos.last_checked_at = now
+                    positions.save()
 
-                if decision.action != "sell":
-                    continue
+                    if pos.manual_only or not cfg.auto_sell_enabled or decision.action != "sell":
+                        continue
 
-                log.info("AUTO-SELL %s (%s): %s", pos.symbol, pos.token_ca, decision.reason)
-                res = await sell_position(pos, decision.ratio, cfg, decision.reason, full_quote=sell_q if decision.ratio >= 0.999 else None)
-                if res.executed:
-                    if decision.is_partial_tp and decision.ratio < 0.999:
-                        positions.mark_partial_tp(pos.id, decision.ratio)
-                    else:
-                        positions.close(pos.id)
-                icon = "💰" if res.executed else ("🧪" if res.dry_run else "⚠️")
-                chain_name = EVM_CHAINS[pos.chain_id].name
-                msg = (
-                    f"{icon} *[PekoGap 자동 매도]*\n"
-                    f"*{pos.symbol}* (`{chain_name}`)\n"
-                    f"사유: {decision.reason}\n"
-                    f"결과: {res.status}"
-                    + (f"\n{res.explorer_url}" if res.explorer_url else "")
-                )
-                await send_alert(msg, cfg, client)
+                    log.info("AUTO-SELL %s (%s): %s", pos.symbol, pos.token_ca, decision.reason)
+                    res = await sell_position(pos, decision.ratio, cfg, decision.reason, full_quote=sell_q if decision.ratio >= 0.999 else None)
+                    settlement = record_sale(positions, pos, decision.ratio, res.received_usd, decision.reason) if res.executed else ""
+                    icon = "💰" if res.executed else ("🧪" if res.dry_run else "⚠️")
+                    chain_name = EVM_CHAINS[pos.chain_id].name
+                    msg = (
+                        f"{icon} *[PekoGap 자동 매도]*\n"
+                        f"*{pos.symbol}* (`{chain_name}`)\n"
+                        f"사유: {decision.reason}\n"
+                        f"결과: {res.status}"
+                        + (f"\n{res.explorer_url}" if res.explorer_url else "")
+                    )
+                    await send_alert(settlement or msg, cfg, client)
         except Exception as exc:
             log.warning("Position monitor error: %s", exc)
         await asyncio.sleep(max(3, cfg.sell_poll_sec))
@@ -234,15 +253,15 @@ async def handle_saved_command(text: str, cfg: BotConfig, positions: PositionSto
             await client.send_message("me", f"매칭되는 보유 포지션이 없습니다: `{target}`")
             return
         for p in matched:
-            res = await sell_position(p, ratio, cfg, f"텔레그램 수동 매도 ({int(ratio * 100)}%)")
-            if res.executed:
-                if ratio >= 0.999:
-                    positions.close(p.id)
-                else:
-                    positions.mark_partial_tp(p.id, ratio)
+            async with positions.sell_lock:
+                if p.closed:
+                    continue
+                reason = f"텔레그램 수동 매도 ({int(ratio * 100)}%)"
+                res = await sell_position(p, ratio, cfg, reason)
+                settlement = record_sale(positions, p, ratio, res.received_usd, reason) if res.executed else ""
             await client.send_message(
                 "me",
-                f"⚡ **수동 매도 · {p.symbol}**: {res.status}" + (f"\n{res.explorer_url}" if res.explorer_url else ""),
+                settlement or f"⚡ **수동 매도 · {p.symbol}**: {res.status}" + (f"\n{res.explorer_url}" if res.explorer_url else ""),
             )
 
 
@@ -301,8 +320,7 @@ async def run(replay: int = 0) -> None:
                                                      ca_cache=ca_cache)
 
                 tasks.append(asyncio.create_task(watch_swaps(cfg, on_swap)))
-            if cfg.auto_sell_enabled:
-                tasks.append(asyncio.create_task(position_monitor_loop(cfg, positions, client)))
+            tasks.append(asyncio.create_task(position_monitor_loop(cfg, positions, client)))
             log.info("Listening for @pachepot_bot alerts in Ingchat (%s) + auto-sell monitor...", INGCHAT_ID)
             await client.run_until_disconnected()
         finally:
