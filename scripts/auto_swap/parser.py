@@ -7,10 +7,12 @@ from dataclasses import dataclass
 from .config import SLUG_TO_CHAIN_ID
 
 EVM_ADDRESS_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
-SPIKE_LINE_RE = re.compile(r"\*\*(.+?)\s*\|\s*([+-]?[0-9]+(?:\.[0-9]+)?)%\s*\(([^)]+)\)\*\*")
-DEX_LINE_RE = re.compile(r"(dex:[^\s:]+(?::[^\s:]+)+)\s*:\s*([0-9]+(?:\.[0-9]+)?)")
+SPIKE_LINE_RE = re.compile(
+    r"(?m)^(?:\*\*)?([^\n*|]+?)\s*\|\s*([+-]?[0-9]+(?:\.[0-9]+)?)%\s*\(([^)]+)\)(?:\*\*)?\s*$"
+)
+DEX_LINE_RE = re.compile(r"(dex:[^\s:]+(?::[^\s:]+)+)\s*:\s*([0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)")
 CA_LINE_RE = re.compile(r"CA:\s*`?(0x[0-9a-fA-F]{40})`?")
-POOL_LINE_RE = re.compile(r"Pool:\s*`?(0x[0-9a-fA-F]{40,64})`?")
+POOL_LINE_RE = re.compile(r"Pool:\s*`?(0x(?:[0-9a-fA-F]{64}|[0-9a-fA-F]{40}))`?(?![0-9a-fA-F])")
 
 
 @dataclass(frozen=True)

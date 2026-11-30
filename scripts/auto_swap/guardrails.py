@@ -3,7 +3,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
+import os
+import tempfile
 import time
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -15,10 +18,11 @@ from urllib.parse import quote
 
 import httpx
 
-from .cex_cache import CexPriceCache
-from .config import BotConfig, EVM_CHAINS, LIFI_DIAMOND
+from .cex_cache import CexPriceCache, select_reference_bid
+from .config import BotConfig, EVM_CHAINS, LIFI_DIAMOND, SUPPLY_LOOKBACK_BLOCKS
 from .parser import SpikeAlert
 
+log = logging.getLogger(__name__)
 PROBE_ADDRESS = "0x0000000000000000000000000000000000000001"
 DEXSCREENER_CHAINS = {
     1: "ethereum", 56: "bsc", 8453: "base", 42161: "arbitrum", 10: "optimism",
@@ -41,21 +45,78 @@ class GuardrailResult:
     exploit_mode: bool = False
 
 
+def atomic_write_json(path: Path, payload: Any) -> None:
+    """Atomically write JSON with fsync and unique temp file to prevent torn or racing writes."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, indent=2, ensure_ascii=False)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 class RiskState:
-    """Durable per-token cooldown and daily spend circuit breaker."""
+    """Durable per-token cooldown, pending-tx ledger, and daily spend circuit breaker."""
 
     def __init__(self, path: Path):
         self.execution_lock = asyncio.Lock()
+        self._token_locks: dict[tuple[int, str], asyncio.Lock] = {}
         self.path = path
+        self.load_error = False
         self.data = self._load()
 
+    def token_lock(self, chain_id: int, token_ca: str) -> asyncio.Lock:
+        key = (chain_id, token_ca.lower())
+        lock = self._token_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._token_locks[key] = lock
+        return lock
+
+    def _empty_state(self) -> dict[str, Any]:
+        return {
+            "day": self._today(),
+            "trades": 0,
+            "spent_usdc": 0.0,
+            "cooldowns": {},
+            "supplies": {},
+            "pending_txs": {},
+        }
+
     def _load(self) -> dict[str, Any]:
-        if self.path.exists():
+        if not self.path.exists():
+            return self._empty_state()
+        try:
+            loaded = json.loads(self.path.read_text(encoding="utf-8"))
+            if not isinstance(loaded, dict):
+                raise ValueError("state root must be a JSON object")
+            base = self._empty_state()
+            base.update(loaded)
+            if not isinstance(base.get("cooldowns"), dict):
+                base["cooldowns"] = {}
+            if not isinstance(base.get("supplies"), dict):
+                base["supplies"] = {}
+            if not isinstance(base.get("pending_txs"), dict):
+                base["pending_txs"] = {}
+            return base
+        except Exception as exc:
+            self.load_error = True
+            backup = self.path.with_name(f"{self.path.name}.corrupt.{int(time.time())}")
             try:
-                return json.loads(self.path.read_text(encoding="utf-8"))
-            except Exception:
-                pass
-        return {"day": self._today(), "trades": 0, "spent_usdc": 0.0, "cooldowns": {}, "supplies": {}}
+                os.replace(self.path, backup)
+                log.error("RiskState file corrupt (%s); backed up to %s and halting new trades", exc, backup)
+            except OSError:
+                log.error("RiskState file corrupt (%s); halting new trades", exc)
+            return self._empty_state()
 
     @staticmethod
     def _today() -> str:
@@ -69,31 +130,123 @@ class RiskState:
             self.data["spent_usdc"] = 0.0
 
     def save(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.data, indent=2), encoding="utf-8")
-        tmp.replace(self.path)
+        atomic_write_json(self.path, self.data)
 
-    def check_limits(self, chain_id: int, token_ca: str, cfg: BotConfig, now: float | None = None) -> str | None:
+    def _pending_buy_totals(self) -> tuple[int, float]:
+        today = self._today()
+        pending = self.data.get("pending_txs") or {}
+        count = 0
+        spent = 0.0
+        for rec in pending.values():
+            if not isinstance(rec, dict) or rec.get("side") != "buy":
+                continue
+            if rec.get("day", today) == today:
+                count += 1
+                spent += float(rec.get("usdc", 0.0) or 0.0)
+        return count, spent
+
+    def has_pending_buy(self, chain_id: int, token_ca: str) -> bool:
+        ca = token_ca.lower()
+        for rec in (self.data.get("pending_txs") or {}).values():
+            if (isinstance(rec, dict) and rec.get("side") == "buy"
+                    and int(rec.get("chain_id", -1)) == chain_id
+                    and str(rec.get("token_ca", "")).lower() == ca):
+                return True
+        return False
+
+    def check_limits(
+        self,
+        chain_id: int,
+        token_ca: str,
+        cfg: BotConfig,
+        now: float | None = None,
+        spend_usd: float | None = None,
+    ) -> str | None:
+        if self.load_error:
+            return "상태 파일 손상 감지 — 수동 복구 전 거래 중단"
         self._roll_day()
         now = time.time() if now is None else now
-        if self.data["trades"] >= cfg.max_daily_trades:
-            return f"일일 최대 거래 횟수 초과 ({self.data['trades']}/{cfg.max_daily_trades})"
-        if self.data["spent_usdc"] + cfg.buy_usdc > cfg.max_daily_usdc:
-            return f"일일 최대 투입 한도 초과 ({self.data['spent_usdc']:.2f}+{cfg.buy_usdc:.2f} > {cfg.max_daily_usdc:.2f} USDC)"
-        key = f"{chain_id}:{token_ca}"
+        ca = token_ca.lower()
+        planned = cfg.buy_usdc if spend_usd is None else float(spend_usd)
+        pending_trades, pending_spent = self._pending_buy_totals()
+        total_trades = int(self.data.get("trades", 0)) + pending_trades
+        total_spent = float(self.data.get("spent_usdc", 0.0)) + pending_spent
+        if total_trades >= cfg.max_daily_trades:
+            return f"일일 최대 거래 횟수 초과 ({total_trades}/{cfg.max_daily_trades})"
+        if total_spent + planned > cfg.max_daily_usdc:
+            return f"일일 최대 투입 한도 초과 ({total_spent:.2f}+{planned:.2f} > {cfg.max_daily_usdc:.2f} USDC)"
+        if self.has_pending_buy(chain_id, ca):
+            return "동일 토큰 미확정(pending) 매수 트랜잭션 존재"
+        key = f"{chain_id}:{ca}"
         last = float(self.data.get("cooldowns", {}).get(key, 0))
         if now - last < cfg.token_cooldown_sec:
             remain = int(cfg.token_cooldown_sec - (now - last))
             return f"동일 토큰 쿨다운 중 ({remain}초 남음)"
         return None
 
+    def register_pending_tx(
+        self,
+        tx_hash: str,
+        chain_id: int,
+        token_ca: str,
+        usdc: float,
+        *,
+        side: str = "buy",
+        meta: dict[str, Any] | None = None,
+        now: float | None = None,
+    ) -> None:
+        """Persist broadcast TX immediately so timeouts/restarts cannot trigger duplicate orders."""
+        self._roll_day()
+        now = time.time() if now is None else now
+        ca = token_ca.lower()
+        tx_key = tx_hash if tx_hash.startswith("0x") else f"0x{tx_hash}"
+        record = {
+            "tx_hash": tx_key,
+            "chain_id": chain_id,
+            "token_ca": ca,
+            "usdc": float(usdc),
+            "side": side,
+            "day": self._today(),
+            "created_at": now,
+            **(meta or {}),
+        }
+        self.data.setdefault("pending_txs", {})[tx_key] = record
+        if side == "buy":
+            self.data.setdefault("cooldowns", {})[f"{chain_id}:{ca}"] = now
+        self.save()
+
+    def settle_pending_tx(
+        self,
+        tx_hash: str,
+        succeeded: bool,
+        *,
+        actual_usdc: float | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any] | None:
+        self._roll_day()
+        tx_key = tx_hash if tx_hash.startswith("0x") else f"0x{tx_hash}"
+        rec = (self.data.get("pending_txs") or {}).pop(tx_key, None)
+        if rec is None:
+            return None
+        if succeeded and rec.get("side") == "buy":
+            now = time.time() if now is None else now
+            spent = float(rec.get("usdc", 0.0) if actual_usdc is None else actual_usdc)
+            self.data["trades"] = int(self.data.get("trades", 0)) + 1
+            self.data["spent_usdc"] = float(self.data.get("spent_usdc", 0.0)) + spent
+            self.data.setdefault("cooldowns", {})[f"{rec['chain_id']}:{str(rec['token_ca']).lower()}"] = now
+        self.save()
+        return rec
+
+    def pending_txs(self) -> list[dict[str, Any]]:
+        return [dict(v) for v in (self.data.get("pending_txs") or {}).values() if isinstance(v, dict)]
+
     def record_trade(self, chain_id: int, token_ca: str, usdc: float, now: float | None = None) -> None:
         self._roll_day()
         now = time.time() if now is None else now
+        ca = token_ca.lower()
         self.data["trades"] = int(self.data.get("trades", 0)) + 1
         self.data["spent_usdc"] = float(self.data.get("spent_usdc", 0.0)) + usdc
-        self.data.setdefault("cooldowns", {})[f"{chain_id}:{token_ca}"] = now
+        self.data.setdefault("cooldowns", {})[f"{chain_id}:{ca}"] = now
         self.save()
 
 
@@ -118,41 +271,54 @@ async def check_supply_inflation(
     state: RiskState,
     rpc_url: str | None = None,
 ) -> str | None:
-    """Detect infinite-mint exploits by comparing latest totalSupply against ~100 blocks prior."""
+    """Detect infinite-mint exploits by comparing latest totalSupply against prior blocks.
+
+    Fails closed when neither historical state nor a previously verified baseline is available.
+    """
     rpc_url = rpc_url or EVM_CHAINS[chain_id].rpc
+    ca = token_ca.lower()
     try:
-        head_hex = await _rpc_call(client, rpc_url, "eth_blockNumber", [])
-        latest_hex = await _rpc_call(client, rpc_url, "eth_call", [{"to": token_ca, "data": "0x18160ddd"}, "latest"])
+        head_hex, latest_hex = await asyncio.gather(
+            _rpc_call(client, rpc_url, "eth_blockNumber", []),
+            _rpc_call(client, rpc_url, "eth_call", [{"to": ca, "data": "0x18160ddd"}, "latest"]),
+        )
         if not isinstance(latest_hex, str) or not latest_hex.startswith("0x") or len(latest_hex) < 3:
             return "totalSupply 조회 불가 (비표준 토큰)"
         latest_supply = int(latest_hex, 16)
         if latest_supply <= 0:
             return "totalSupply가 0인 토큰"
 
-        key = f"{chain_id}:{token_ca}"
+        key = f"{chain_id}:{ca}"
         prior_supply: int | None = None
+        lookback = SUPPLY_LOOKBACK_BLOCKS.get(chain_id, 100)
         if isinstance(head_hex, str) and head_hex.startswith("0x"):
-            prior_block = max(1, int(head_hex, 16) - 100)
+            prior_block = max(1, int(head_hex, 16) - lookback)
             try:
                 prior_hex = await _rpc_call(
-                    client, rpc_url, "eth_call", [{"to": token_ca, "data": "0x18160ddd"}, hex(prior_block)]
+                    client, rpc_url, "eth_call", [{"to": ca, "data": "0x18160ddd"}, hex(prior_block)]
                 )
                 if isinstance(prior_hex, str) and prior_hex.startswith("0x") and len(prior_hex) >= 3:
-                    prior_supply = int(prior_hex, 16)
+                    val = int(prior_hex, 16)
+                    if val > 0:
+                        prior_supply = val
             except Exception:
                 prior_supply = None
 
         cached = state.data.setdefault("supplies", {}).get(key)
         if prior_supply is None and isinstance(cached, int) and cached > 0:
             prior_supply = cached
-        if cached is None:
-            state.data["supplies"][key] = latest_supply
-            state.save()
 
-        if prior_supply and prior_supply > 0:
-            inflation_pct = (latest_supply - prior_supply) / prior_supply * 100.0
-            if inflation_pct > max_inflation_pct:
-                return f"무한 발행(totalSupply) 의심 (+{inflation_pct:.2f}% 급증)"
+        if prior_supply is None or prior_supply <= 0:
+            return "과거 totalSupply 기준선 조회 불가 (무한 발행 검증 실패)"
+
+        inflation_pct = (latest_supply - prior_supply) / prior_supply * 100.0
+        if inflation_pct > max_inflation_pct:
+            return f"무한 발행(totalSupply) 의심 (+{inflation_pct:.2f}% 급증)"
+
+        # Only cache baseline AFTER verifying it has not inflated.
+        if cached is None:
+            state.data["supplies"][key] = prior_supply
+            state.save()
     except Exception as exc:
         return f"토큰 공급량 검증 실패 ({exc})"
     return None
@@ -178,7 +344,11 @@ async def check_pool_liquidity(
     return None, max_liq
 
 
-async def _fetch_best_bid(client: httpx.AsyncClient, symbol: str) -> tuple[str, float] | None:
+async def _fetch_best_bid(
+    client: httpx.AsyncClient,
+    symbol: str,
+    preferred_venues: set[str] | None = None,
+) -> tuple[str, float] | None:
     sym = quote(symbol.strip().upper(), safe="")
     tickers = (
         ("Binance", f"https://data-api.binance.vision/api/v3/ticker/bookTicker?symbol={sym}USDT", ("bidPrice",)),
@@ -199,21 +369,28 @@ async def _fetch_best_bid(client: httpx.AsyncClient, symbol: str) -> tuple[str, 
         return float(value)
 
     bids = await asyncio.gather(*(fetch_bid(url, path) for _, url, path in tickers), return_exceptions=True)
-    best_venue, best_bid = None, 0.0
+    venue_bids: dict[str, float] = {}
     for (venue, _, _), bid in zip(tickers, bids):
-        if isinstance(bid, float) and math.isfinite(bid) and bid > best_bid:
-            best_venue, best_bid = venue, bid
-    return (best_venue, best_bid) if best_venue is not None else None
+        if isinstance(bid, float) and math.isfinite(bid) and bid > 0:
+            venue_bids[venue] = bid
+    return select_reference_bid(venue_bids, preferred_venues=preferred_venues)
 
 
 async def check_cex_reference(
-    client: httpx.AsyncClient, symbol: str, dex_price_usd: float, min_premium_pct: float,
+    client: httpx.AsyncClient,
+    symbol: str,
+    dex_price_usd: float,
+    min_premium_pct: float,
     cache: CexPriceCache | None = None,
+    *,
+    preferred_venues: set[str] | None = None,
+    force_live: bool = False,
+    max_age_sec: float = 15.0,
 ) -> tuple[str | None, str | None, float | None, float | None]:
-    if cache is not None and cache.is_fresh():
-        best = cache.get_best_bid(symbol)
+    if not force_live and cache is not None and cache.is_fresh(max_age_sec):
+        best = cache.get_best_bid(symbol, max_age_sec=max_age_sec, preferred_venues=preferred_venues)
     else:
-        best = await _fetch_best_bid(client, symbol)
+        best = await _fetch_best_bid(client, symbol, preferred_venues=preferred_venues)
     if best is None:
         return "주요 CEX 미상장 토큰 (러그풀 방지)", None, None, None
     best_venue, best_bid = best
@@ -226,6 +403,51 @@ async def check_cex_reference(
             best_venue, best_bid, premium_pct,
         )
     return None, best_venue, best_bid, premium_pct
+
+
+def validate_lifi_quote(
+    q: dict[str, Any],
+    *,
+    from_chain_id: int,
+    to_chain_id: int,
+    from_token: str,
+    to_token: str,
+    wallet_address: str,
+) -> None:
+    """Validate router, chain IDs, tokens, recipient, approvalAddress, and min output on LI.FI quotes."""
+    tx = q.get("transactionRequest") or {}
+    est = q.get("estimate") or {}
+    action = q.get("action") or {}
+
+    if str(tx.get("to", "")).lower() != LIFI_DIAMOND:
+        raise RuntimeError("LI.FI 공식 Diamond 주소 불일치")
+    if int(est.get("toAmountMin") or "0") <= 0:
+        raise RuntimeError("최소 수령량이 0 이하")
+
+    tx_chain = tx.get("chainId")
+    if tx_chain is not None:
+        parsed_chain = int(tx_chain, 16) if isinstance(tx_chain, str) and tx_chain.startswith("0x") else int(tx_chain)
+        if parsed_chain != from_chain_id:
+            raise RuntimeError(f"LI.FI tx chainId 불일치 ({parsed_chain} != {from_chain_id})")
+
+    approval_addr = est.get("approvalAddress")
+    if approval_addr and str(approval_addr).lower() != LIFI_DIAMOND:
+        raise RuntimeError("LI.FI approvalAddress 불일치")
+
+    if action:
+        if action.get("fromChainId") is not None and int(action["fromChainId"]) != from_chain_id:
+            raise RuntimeError("LI.FI action.fromChainId 불일치")
+        if action.get("toChainId") is not None and int(action["toChainId"]) != to_chain_id:
+            raise RuntimeError("LI.FI action.toChainId 불일치")
+        to_addr = action.get("toAddress")
+        if to_addr and str(to_addr).lower() != wallet_address.lower():
+            raise RuntimeError("LI.FI 수신자(toAddress) 불일치")
+        act_from = (action.get("fromToken") or {}).get("address")
+        if act_from and str(act_from).lower() != from_token.lower():
+            raise RuntimeError("LI.FI 입력 토큰(fromToken) 불일치")
+        act_to = (action.get("toToken") or {}).get("address")
+        if act_to and str(act_to).lower() != to_token.lower():
+            raise RuntimeError("LI.FI 출력 토큰(toToken) 불일치")
 
 
 async def fetch_lifi_quote(
@@ -257,16 +479,18 @@ async def fetch_lifi_quote(
     if r.status_code != 200:
         raise RuntimeError(f"LI.FI HTTP {r.status_code}")
     q = r.json()
-    tx = q.get("transactionRequest") or {}
-    est = q.get("estimate") or {}
-    if str(tx.get("to", "")).lower() != LIFI_DIAMOND:
-        raise RuntimeError("LI.FI 공식 Diamond 주소 불일치")
-    if int(est.get("toAmountMin") or "0") <= 0:
-        raise RuntimeError("최소 수령량이 0 이하")
+    validate_lifi_quote(
+        q,
+        from_chain_id=from_chain_id,
+        to_chain_id=dest_chain,
+        from_token=from_token,
+        to_token=to_token,
+        wallet_address=wallet_address,
+    )
     return q
 
 
-def estimate_gas_usd(quote: dict[str, Any], strict: bool = False) -> float:
+def estimate_gas_usd(quote: dict[str, Any], strict: bool = True) -> float:
     est = quote.get("estimate") or {}
     costs = list(est.get("gasCosts") or []) + [f for f in (est.get("feeCosts") or []) if f.get("included") is not True]
     if strict and (not est.get("gasCosts") or any(
@@ -301,9 +525,17 @@ async def evaluate_alert(
         return GuardrailResult(False, "블랙리스트 토큰")
     if cfg.allowlist and alert.token_ca not in cfg.allowlist:
         return GuardrailResult(False, "화이트리스트 미등록 토큰")
-    if (cfg.require_verified_ca and ca_cache is not None and ca_cache.is_ready()
-            and not ca_cache.is_verified(alert.chain_id, alert.token_ca)):
-        return GuardrailResult(False, "미검증/사칭 CA 토큰 (공식 거래소·LI.FI 목록 미등록)")
+
+    # Fail closed whenever verified CA enforcement is enabled.
+    if cfg.require_verified_ca:
+        if ca_cache is None or not ca_cache.is_ready():
+            return GuardrailResult(False, "검증 CA 캐시 미준비 (안전 차단)")
+        if not ca_cache.is_verified(alert.chain_id, alert.token_ca):
+            return GuardrailResult(False, "미검증/사칭 CA 토큰 (공식 거래소·LI.FI 목록 미등록)")
+        if hasattr(ca_cache, "matches_symbol") and not ca_cache.matches_symbol(
+            alert.chain_id, alert.token_ca, alert.symbol
+        ):
+            return GuardrailResult(False, "미검증/사칭 CA-심볼 불일치")
 
     limit_err = state.check_limits(alert.chain_id, alert.token_ca, cfg)
     if limit_err:
@@ -318,28 +550,33 @@ async def evaluate_alert(
     exploit_mode = (cfg.exploit_drop_pct > 0 and alert.change_pct <= -abs(cfg.exploit_drop_pct)
                     and ca_cache is not None and ca_cache.is_ready()
                     and ca_cache.is_verified(alert.chain_id, alert.token_ca))
+    preferred_venues: set[str] | None = None
+    if ca_cache is not None and hasattr(ca_cache, "preferred_venues"):
+        pv = ca_cache.preferred_venues(alert.chain_id, alert.token_ca)
+        if pv:
+            preferred_venues = set(pv.keys())
+
     own_client = http_client is None
     client = http_client or httpx.AsyncClient()
     try:
         buy_atomic = to_atomic(cfg.buy_usdc, pay_decimals)
         buy_request = quote_fn(client, alert.chain_id, pay_token, alert.token_ca, buy_atomic, wallet_address, cfg.max_slippage)
-        liquidity = []
-        if exploit_mode:
-            buy_q, = await asyncio.gather(buy_request, return_exceptions=True)
-        else:
-            if supply_fn is None:
-                supply_fn = partial(check_supply_inflation, rpc_url=cfg.read_rpc(alert.chain_id))
-            checks = [
-                supply_fn(client, alert.chain_id, alert.token_ca, cfg.max_supply_inflation_pct, state),
-                buy_request,
-            ]
-            if cfg.min_pool_liquidity_usd > 0:
-                checks.append(liquidity_fn(client, alert.chain_id, alert.token_ca, cfg.min_pool_liquidity_usd))
-            supply_err, buy_q, *liquidity = await asyncio.gather(*checks, return_exceptions=True)
-            if isinstance(supply_err, BaseException):
-                return GuardrailResult(False, f"토큰 공급량 검증 실패 ({supply_err})")
-            if supply_err:
-                return GuardrailResult(False, supply_err)
+        if supply_fn is None:
+            supply_fn = partial(check_supply_inflation, rpc_url=cfg.read_rpc(alert.chain_id))
+
+        # Run totalSupply infinite-mint protection in BOTH normal and exploit modes (in parallel with buy_request).
+        checks: list[Any] = [
+            supply_fn(client, alert.chain_id, alert.token_ca, cfg.max_supply_inflation_pct, state),
+            buy_request,
+        ]
+        if not exploit_mode and cfg.min_pool_liquidity_usd > 0:
+            checks.append(liquidity_fn(client, alert.chain_id, alert.token_ca, cfg.min_pool_liquidity_usd))
+        supply_err, buy_q, *liquidity = await asyncio.gather(*checks, return_exceptions=True)
+
+        if isinstance(supply_err, BaseException):
+            return GuardrailResult(False, f"토큰 공급량 검증 실패 ({supply_err})")
+        if supply_err:
+            return GuardrailResult(False, supply_err)
 
         result = GuardrailResult(False, "")
         if liquidity:
@@ -355,7 +592,7 @@ async def evaluate_alert(
             token_min_out = int(buy_q["estimate"]["toAmountMin"])
             if token_min_out <= 0:
                 raise ValueError("최소 수령량이 0 이하")
-            gas_usd = estimate_gas_usd(buy_q, strict=exploit_mode)
+            gas_usd = estimate_gas_usd(buy_q, strict=True)
         except (KeyError, ValueError, TypeError, AttributeError) as exc:
             return replace(result, reason=f"매수 견적 실패 ({exc})")
 
@@ -363,23 +600,39 @@ async def evaluate_alert(
         if not 0 <= gas_usd <= cfg.max_gas_usd:
             return replace(result, reason=f"가스비 초과 (${gas_usd:.2f} > ${cfg.max_gas_usd:.2f})")
 
-        checks = [] if exploit_mode else [
+        stage2_checks: list[Any] = [] if exploit_mode else [
             quote_fn(client, alert.chain_id, alert.token_ca, pay_token, str(token_min_out),
                      wallet_address, cfg.max_slippage),
         ]
         if cfg.require_cex_listing or exploit_mode:
             if cex_fn is None:
-                cex_fn = partial(check_cex_reference, cache=cex_cache)
+                cex_fn = partial(
+                    check_cex_reference,
+                    cache=cex_cache,
+                    preferred_venues=preferred_venues,
+                    force_live=exploit_mode,
+                    max_age_sec=cfg.cex_cache_max_age_sec,
+                )
             try:
-                to_token = (buy_q.get("action") or {}).get("toToken") or {}
-                to_decimals = int(to_token.get("decimals", 18))
-                if not 0 <= to_decimals <= 255:
+                action_to = (buy_q.get("action") or {}).get("toToken")
+                if isinstance(action_to, dict):
+                    raw_dec = action_to.get("decimals")
+                    if raw_dec is None:
+                        raise ValueError("missing token decimals")
+                    to_decimals = int(raw_dec)
+                else:
+                    to_decimals = 18
+                if not 0 <= to_decimals <= 36:
                     raise ValueError("invalid token decimals")
-                dex_buy_price_usd = cfg.buy_usdc / (token_min_out / 10**to_decimals)
-            except (AttributeError, ValueError, TypeError, OverflowError):
+                denom = token_min_out / (10 ** to_decimals)
+                if denom <= 0:
+                    raise ValueError("zero token quantity")
+                dex_buy_price_usd = cfg.buy_usdc / denom
+            except (AttributeError, ValueError, TypeError, OverflowError, ZeroDivisionError):
                 dex_buy_price_usd = alert.reported_price
-            checks.append(cex_fn(client, alert.symbol, dex_buy_price_usd, cfg.min_cex_premium_pct))
-        results = await asyncio.gather(*checks, return_exceptions=True)
+            stage2_checks.append(cex_fn(client, alert.symbol, dex_buy_price_usd, cfg.min_cex_premium_pct))
+
+        results = await asyncio.gather(*stage2_checks, return_exceptions=True)
         cex = results if exploit_mode else results[1:]
         if cex:
             if isinstance(cex[0], BaseException):
@@ -398,7 +651,10 @@ async def evaluate_alert(
             return replace(result, reason=f"허니팟/매도 유동성 불가 ({sell_q})", roundtrip_ratio=0.0)
 
         result.sell_quote = sell_q
-        sell_back_usd = int(sell_q["estimate"]["toAmountMin"]) / (10 ** pay_decimals)
+        try:
+            sell_back_usd = int(sell_q["estimate"]["toAmountMin"]) / (10 ** pay_decimals)
+        except (KeyError, ValueError, TypeError) as exc:
+            return replace(result, reason=f"매도 견적 파싱 실패 ({exc})", roundtrip_ratio=0.0)
         ratio = sell_back_usd / cfg.buy_usdc if cfg.buy_usdc > 0 else 0.0
         result.roundtrip_ratio = ratio
         if ratio < cfg.min_roundtrip_ratio:

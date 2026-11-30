@@ -22,6 +22,59 @@ DEFAULT_WS_URLS = {
     137: "wss://polygon-bor-rpc.publicnode.com",
 }
 
+# Approximate ~20-30 minute block lookback per chain for totalSupply inflation checks.
+SUPPLY_LOOKBACK_BLOCKS: dict[int, int] = {
+    1: 120,       # ~24 min (12s/block)
+    56: 1200,     # ~15-30 min (0.75-1.5s/block)
+    8453: 600,    # ~20 min (2s/block)
+    42161: 4800,  # ~20 min (0.25s/block)
+    10: 600,      # ~20 min (2s/block)
+    137: 600,     # ~20 min (2s/block)
+    43114: 600,   # ~20 min (2s/block)
+    59144: 600,   # ~20 min (2s/block)
+}
+
+# Canonical V2/V3 Factory contracts per chain (aligned with lib/factory-registry.mjs).
+V2_FACTORIES: dict[int, dict[str, str]] = {
+    1: {
+        "uniswap": "0x5c69bee701ef814a2b6a3edd4b1652cb9cc5aa6f",
+    },
+    56: {
+        "pancakeswap": "0xca143ce32fe78f1f7019d7d551a6402fc5350c73",
+        "uniswap": "0x8909dc15e40173ff4699343b6eb8132c65e18ec6",
+    },
+    8453: {
+        "uniswap": "0x8909dc15e40173ff4699343b6eb8132c65e18ec6",
+    },
+    42161: {
+        "uniswap": "0xf1d7cc64fb4452f05c498126312ebe29f30fbcf9",
+    },
+}
+
+V3_FACTORIES: dict[int, dict[str, str]] = {
+    1: {
+        "uniswap": "0x1f98431c8ad98523631ae4a59f267346ea31f984",
+    },
+    56: {
+        "pancakeswap": "0x0bfbcf9fa4f9c56b0f40a671ad40e0805a091865",
+        "uniswap": "0xdb1d10011ad0ff90774d0c6bb92e5c5c8b4461f7",
+    },
+    8453: {
+        "uniswap": "0x33128a8fc17869897dce68ed026d694621f6fdfd",
+        "pancakeswap": "0x0bfbcf9fa4f9c56b0f40a671ad40e0805a091865",
+    },
+    42161: {
+        "uniswap": "0x1f98431c8ad98523631ae4a59f267346ea31f984",
+        "pancakeswap": "0x0bfbcf9fa4f9c56b0f40a671ad40e0805a091865",
+    },
+    10: {
+        "uniswap": "0x1f98431c8ad98523631ae4a59f267346ea31f984",
+    },
+    137: {
+        "uniswap": "0x1f98431c8ad98523631ae4a59f267346ea31f984",
+    },
+}
+
 
 @dataclass(frozen=True)
 class EvmChain:
@@ -143,6 +196,11 @@ class BotConfig:
     require_verified_ca: bool = True
     exploit_drop_pct: float = 90.0
     direct_router_enabled: bool = True
+    cex_cache_max_age_sec: float = 15.0
+    bridge_timeout_sec: int = 1200
+    manual_poll_sec: int = 60
+    max_bridge_native_wei: int = 5 * 10**16  # 0.05 native gas token cap for bridge tx.value
+    approve_multiplier: float = 1.0  # >1.0 pre-approves bounded allowance up to max_daily_usdc
 
     def read_rpc(self, chain_id: int) -> str:
         return self.rpc_overrides.get(chain_id) or EVM_CHAINS[chain_id].rpc
@@ -213,4 +271,8 @@ class BotConfig:
             time_stop_min_profit_pct=float(os.getenv("AUTO_SELL_TIME_STOP_MIN_PROFIT_PCT", "10")),
             allowlist=allow,
             blocklist=block,
+            cex_cache_max_age_sec=float(os.getenv("AUTO_SWAP_CEX_CACHE_MAX_AGE_SEC", "15")),
+            bridge_timeout_sec=int(os.getenv("AUTO_SWAP_BRIDGE_TIMEOUT_SEC", "1200")),
+            manual_poll_sec=int(os.getenv("AUTO_SELL_MANUAL_POLL_SEC", "60")),
+            approve_multiplier=max(1.0, float(os.getenv("AUTO_SWAP_APPROVE_MULTIPLIER", "1"))),
         )

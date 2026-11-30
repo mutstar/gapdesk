@@ -3,11 +3,16 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import os
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 
 from .config import BotConfig
+from .guardrails import atomic_write_json
+
+log = logging.getLogger(__name__)
 
 
 @dataclass
@@ -29,6 +34,17 @@ class Position:
     closed: bool = False
     manual_only: bool = False
     realized_usd: float = 0.0
+    bought_atomic: int = 0
+    remaining_atomic: int = 0
+    fees_usd: float = 0.0
+    cross_chain: bool = False
+    buy_tx_hash: str = ""
+    from_chain_id: int | None = None
+    bridge_checked_at: float = 0.0
+    bridge_alerted: bool = False
+
+
+_POSITION_FIELDS = {f.name for f in fields(Position)}
 
 
 @dataclass(frozen=True)
@@ -52,39 +68,76 @@ class PositionStore:
             return {}
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
-            return {k: Position(**v) for k, v in raw.items()}
-        except Exception:
+            if not isinstance(raw, dict):
+                raise ValueError("positions root must be a JSON object")
+        except Exception as exc:
+            backup = self.path.with_name(f"{self.path.name}.corrupt.{int(time.time())}")
+            try:
+                os.replace(self.path, backup)
+                log.error("PositionStore file corrupt (%s); backed up to %s", exc, backup)
+            except OSError:
+                log.error("PositionStore file corrupt (%s)", exc)
             return {}
 
+        loaded: dict[str, Position] = {}
+        for key, item in raw.items():
+            if not isinstance(item, dict):
+                log.warning("Skipping malformed position entry %s", key)
+                continue
+            filtered = {k: v for k, v in item.items() if k in _POSITION_FIELDS}
+            try:
+                loaded[key] = Position(**filtered)
+            except Exception as exc:
+                log.warning("Skipping unloadable position %s: %s", key, exc)
+        return loaded
+
     def save(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(
-            json.dumps({k: asdict(v) for k, v in self.positions.items()}, indent=2, ensure_ascii=False),
-            encoding="utf-8",
-        )
-        tmp.replace(self.path)
+        atomic_write_json(self.path, {k: asdict(v) for k, v in self.positions.items()})
 
     def open_positions(self) -> list[Position]:
         return [p for p in self.positions.values() if not p.closed]
+
+    def has_open_position(self, chain_id: int, token_ca: str) -> bool:
+        ca = token_ca.lower()
+        return any(
+            not p.closed and p.chain_id == chain_id and p.token_ca.lower() == ca
+            for p in self.positions.values()
+        )
 
     def add(self, pos: Position) -> None:
         self.positions[pos.id] = pos
         self.save()
 
-    def mark_partial_tp(self, pos_id: str, sold_ratio: float) -> None:
+    def record_partial_sale(
+        self,
+        pos_id: str,
+        sold_ratio: float,
+        *,
+        sold_atomic: int = 0,
+        is_partial_tp: bool = False,
+    ) -> None:
         pos = self.positions.get(pos_id)
         if not pos:
             return
-        pos.partial_tp_done = True
+        if is_partial_tp:
+            pos.partial_tp_done = True
         pos.remaining_cost_usd = max(0.01, pos.remaining_cost_usd * (1.0 - sold_ratio))
+        if pos.remaining_atomic > 0:
+            if sold_atomic > 0:
+                pos.remaining_atomic = max(0, pos.remaining_atomic - sold_atomic)
+            else:
+                pos.remaining_atomic = max(0, int(pos.remaining_atomic * (1.0 - sold_ratio)))
         self.save()
+
+    def mark_partial_tp(self, pos_id: str, sold_ratio: float) -> None:
+        self.record_partial_sale(pos_id, sold_ratio, is_partial_tp=True)
 
     def close(self, pos_id: str) -> None:
         pos = self.positions.get(pos_id)
         if not pos:
             return
         pos.closed = True
+        pos.remaining_atomic = 0
         self.save()
 
 

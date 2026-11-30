@@ -1,4 +1,4 @@
-"""Detect one-minute DEX price drops against known quote assets."""
+"""Detect one-minute DEX price drops against known quote assets with factory verification."""
 from __future__ import annotations
 
 import asyncio
@@ -8,7 +8,7 @@ import time
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 
-from .config import EVM_CHAINS
+from .config import EVM_CHAINS, V2_FACTORIES, V3_FACTORIES
 from .parser import EVM_ADDRESS_RE, SpikeAlert
 
 log = logging.getLogger(__name__)
@@ -37,6 +37,13 @@ OTHER_QUOTES = {
     137: {"0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x7ceb23fd6bc0add59e62ac25578270cff1b9f619"},
 }
 
+# Function selectors: factory()=0xc45a0155, fee()=0xddca3f43,
+# getPair(address,address)=0xe6a43905, getPool(address,address,uint24)=0x1698ee82
+_SEL_FACTORY = "0xc45a0155"
+_SEL_FEE = "0xddca3f43"
+_SEL_GET_PAIR = "0xe6a43905"
+_SEL_GET_POOL = "0x1698ee82"
+
 
 def decode_v2_sync_ratio(data: str) -> float:
     if not isinstance(data, str) or not data.startswith("0x") or len(data) < 130:
@@ -54,7 +61,26 @@ def decode_v3_sqrt_ratio(data: str) -> float:
     sqrt_price = int(data[130:194], 16)
     if not 0 < sqrt_price < 2**160:
         raise ValueError("invalid uint160 sqrtPriceX96")
+    # Check active liquidity word when present (word 3: [194:258]) to reject empty-tick spikes.
+    if len(data) >= 258:
+        liquidity = int(data[194:258], 16)
+        if liquidity <= 0:
+            raise ValueError("zero active liquidity in V3/V4 swap")
     return (sqrt_price / 2**96)**2
+
+
+def _addr_word(addr: str) -> str:
+    return addr.lower().removeprefix("0x").rjust(64, "0")
+
+
+def _uint_word(value: int) -> str:
+    return f"{value:064x}"
+
+
+def _decode_address(raw: bytes) -> str | None:
+    if len(raw) != 32 or any(raw[:12]):
+        return None
+    return "0x" + raw[12:].hex()
 
 
 @dataclass
@@ -62,44 +88,112 @@ class Pool:
     highs: deque = field(default_factory=deque)
     lows: deque = field(default_factory=deque)
     resolved: bool = False
-    target: tuple[str, str, int] | None = None
+    # (address, symbol, index, dex_protocol_tag)
+    target: tuple[str, str, int, str] | None = None
     triggered: bool = False
+    last_block: int | None = None
 
-    def observe(self, now, ratio):
+    def observe(self, now, ratio, block_number: int | None = None):
         for series in (self.highs, self.lows):
             while series and series[0][0] < now - 60:
                 series.popleft()
         if not self.highs:
             self.triggered = False
-        high = max(self.highs[0][1], ratio) if self.highs else ratio
-        low = min(self.lows[0][1], ratio) if self.lows else ratio
+        # Require pre-drop high/low from a prior block when block_number is known
+        # to ignore intra-block flash-loan or sandwich price swings.
+        if block_number is not None:
+            prior_highs = [r for _, r, blk in self.highs if blk is None or blk < block_number]
+            prior_lows = [r for _, r, blk in self.lows if blk is None or blk < block_number]
+            high = max(prior_highs[0], ratio) if prior_highs else ratio
+            low = min(prior_lows[0], ratio) if prior_lows else ratio
+        else:
+            high = max(self.highs[0][1], ratio) if self.highs else ratio
+            low = min(self.lows[0][1], ratio) if self.lows else ratio
         while self.highs and self.highs[-1][1] <= ratio:
             self.highs.pop()
         while self.lows and self.lows[-1][1] >= ratio:
             self.lows.pop()
-        self.highs.append((now, ratio))
-        self.lows.append((now, ratio))
+        self.highs.append((now, ratio, block_number))
+        self.lows.append((now, ratio, block_number))
+        self.last_block = block_number
         return (1 - ratio / high) * 100, (1 - low / ratio) * 100
 
 
-async def resolve_target(session, cfg, cid, pool, *, v4=False):
+async def _verify_pool_factory(call, cid: int, pool: str, t0: str, t1: str, topic: str) -> str | None:
+    """Verify V2/V3 pool address against canonical official factory contracts.
+
+    Returns canonical dex prefix like 'pancakeswap:v2' or 'uniswap:v3', or None if unverified.
+    """
+    is_v2 = topic == V2_SYNC_TOPIC
+    factories = V2_FACTORIES.get(cid, {}) if is_v2 else V3_FACTORIES.get(cid, {})
+    if not factories:
+        return None
+    by_addr = {addr.lower(): dex for dex, addr in factories.items()}
+    try:
+        reported_factory = _decode_address(await call(pool, _SEL_FACTORY))
+    except Exception:
+        return None
+    if not reported_factory or reported_factory not in by_addr:
+        return None
+    dex_name = by_addr[reported_factory]
+    try:
+        if is_v2:
+            canonical = _decode_address(
+                await call(reported_factory, _SEL_GET_PAIR + _addr_word(t0) + _addr_word(t1))
+            )
+            proto = "v2"
+        else:
+            fee_raw = await call(pool, _SEL_FEE)
+            if len(fee_raw) != 32:
+                return None
+            fee = int.from_bytes(fee_raw, "big")
+            if not 0 < fee < 1_000_000:
+                return None
+            canonical = _decode_address(
+                await call(reported_factory, _SEL_GET_POOL + _addr_word(t0) + _addr_word(t1) + _uint_word(fee))
+            )
+            proto = "v3"
+    except Exception:
+        return None
+    if canonical != pool.lower():
+        return None
+    return f"{dex_name}:{proto}"
+
+
+async def resolve_target(session, cfg, cid, pool, *, v4=False, topic: str = V3_SWAP_TOPIC):
     async def call(address, selector):
         payload = {"jsonrpc": "2.0", "id": 1, "method": "eth_call",
                    "params": [{"to": address, "data": selector}, "latest"]}
         async with session.post(cfg.read_rpc(cid), json=payload, timeout=8) as response:
             response.raise_for_status()
-            return bytes.fromhex((await response.json())["result"].removeprefix("0x"))
+            body = await response.json()
+            if "error" in body or not isinstance(body.get("result"), str):
+                raise ValueError(str(body.get("error") or "missing eth_call result"))
+            return bytes.fromhex(body["result"].removeprefix("0x"))
 
     if v4:
-        raw_key = await call(V4_MANAGERS[cid][1], "0x86b6be7d" + pool[2:52] + "0" * 14)
+        managers = V4_MANAGERS.get(cid)
+        if not managers:
+            return None
+        raw_key = await call(managers[1], "0x86b6be7d" + pool[2:52] + "0" * 14)
         words = (raw_key[:32], raw_key[32:64])
     else:
         words = await asyncio.gather(call(pool, "0x0dfe1681"), call(pool, "0xd21220a7"))
     if any(len(w) != 32 or any(w[:12]) or (not v4 and not any(w)) for w in words):
         raise ValueError("invalid pool token address")
+    t0 = "0x" + words[0][12:].hex()
+    t1 = "0x" + words[1][12:].hex()
+
+    if v4:
+        verified_proto = "uniswap:v4"
+    else:
+        verified_proto = await _verify_pool_factory(call, cid, pool, t0, t1, topic)
+        if not verified_proto:
+            return None
+
     chain = EVM_CHAINS[cid]
-    quotes = OTHER_QUOTES[cid] | {chain.usdc, chain.usdt, "0x" + "00" * 20}
-    targets = [(i, "0x" + w[12:].hex()) for i, w in enumerate(words) if "0x" + w[12:].hex() not in quotes]
+    quotes = OTHER_QUOTES.get(cid, set()) | {chain.usdc, chain.usdt, "0x" + "00" * 20}
+    targets = [(i, addr) for i, addr in enumerate((t0, t1)) if addr not in quotes]
     if len(targets) != 1:
         return None
     index, address = targets[0]
@@ -111,38 +205,68 @@ async def resolve_target(session, cfg, cid, pool, *, v4=False):
         if int.from_bytes(raw[:32], "big") != 32 or not 0 < size <= len(raw) - 64:
             raise ValueError("invalid symbol")
         raw = raw[64:64 + size]
-    return address, raw.decode("utf8"), index
+    symbol = raw.decode("utf8").strip()
+    if not symbol:
+        raise ValueError("empty symbol")
+    return address, symbol, index, verified_proto
 
 
 class SwapWatcher:
-    def __init__(self, cfg, session, on_alert):
+    def __init__(self, cfg, session, on_alert, *, max_concurrent_alerts: int = 8):
         self.cfg = cfg
         self.session = session
         self.on_alert = on_alert
-        self.pools = OrderedDict()
+        self.pools: OrderedDict[tuple[int, str], Pool] = OrderedDict()
+        self._sem = asyncio.Semaphore(max_concurrent_alerts)
+        self._inflight: set[tuple[int, str]] = set()
+        self._tasks: set[asyncio.Task] = set()
 
-    async def process(self, cid, event, now):
+    def _dispatch_alert(self, alert: SpikeAlert) -> None:
+        token_key = (alert.chain_id, alert.token_ca)
+        if token_key in self._inflight:
+            return
+        self._inflight.add(token_key)
+
+        async def runner():
+            try:
+                async with self._sem:
+                    await self.on_alert(alert)
+            except Exception:
+                log.exception("Alert handler error for %s (%s)", alert.symbol, alert.token_ca)
+            finally:
+                self._inflight.discard(token_key)
+
+        task = asyncio.create_task(runner())
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    async def process(self, cid, event, now, *, dispatch_async: bool = False):
         topics = event.get("topics") or []
         pool = event.get("address", "").lower()
         if event.get("removed") or not topics or topics[0] not in TOPICS or not EVM_ADDRESS_RE.fullmatch(pool):
             return
         topic = topics[0]
         if topic == V4_SWAP_TOPIC:
-            if pool != V4_MANAGERS[cid][0] or len(topics) < 2:
+            managers = V4_MANAGERS.get(cid)
+            if not managers or pool != managers[0] or len(topics) < 2:
                 return
             if not isinstance(topics[1], str) or not re.fullmatch(r"0x[0-9a-fA-F]{64}", topics[1]):
                 return
             pool = topics[1].lower()
         decoder = decode_v2_sync_ratio if topic == V2_SYNC_TOPIC else decode_v3_sqrt_ratio
         ratio = decoder(event["data"])
+        raw_blk = event.get("blockNumber")
+        block_number = int(raw_blk, 16) if isinstance(raw_blk, str) and raw_blk.startswith("0x") else (
+            int(raw_blk) if isinstance(raw_blk, int) else None
+        )
         key = cid, pool
         if key not in self.pools:
-            if len(self.pools) >= 5000:
+            if len(self.pools) >= 10000:
                 self.pools.popitem(last=False)
             self.pools[key] = Pool()
         self.pools.move_to_end(key)
         state = self.pools[key]
-        drops = state.observe(now, ratio)
+        drops = state.observe(now, ratio, block_number=block_number)
 
         def qualifies(drop):
             return self.cfg.min_drop_pct <= drop and (self.cfg.max_drop_pct <= 0 or drop <= self.cfg.max_drop_pct)
@@ -151,17 +275,29 @@ class SwapWatcher:
             state.triggered = False
             return
         if not state.resolved:
-            state.target = await resolve_target(self.session, self.cfg, cid, pool, v4=topic == V4_SWAP_TOPIC)
+            resolved = await resolve_target(
+                self.session, self.cfg, cid, pool, v4=topic == V4_SWAP_TOPIC, topic=topic
+            )
+            if resolved is not None and len(resolved) == 3:
+                # Backward compatibility with tests mocking resolve_target returning 3-tuple.
+                addr, sym, idx = resolved
+                resolved = (addr, sym, idx, TOPICS[topic])
+            state.target = resolved
             state.resolved = True
         if state.target is None:
             return
-        address, symbol, index = state.target
+        address, symbol, index, proto_tag = state.target
         drop = drops[index]
         if qualifies(drop) and not state.triggered:
             slug = EVM_CHAINS[cid].slug
-            # The guardrails derive USD price from the executable quote.
-            await self.on_alert(SpikeAlert(symbol, -drop, "1min", f"dex:{TOPICS[topic]}:{slug}",
-                                           slug, cid, 0.0, address, pool))
+            alert = SpikeAlert(
+                symbol, -drop, "1min", f"dex:{proto_tag}:{slug}",
+                slug, cid, 0.0, address, pool,
+            )
+            if dispatch_async:
+                self._dispatch_alert(alert)
+            else:
+                await self.on_alert(alert)
         state.triggered = qualifies(drop)
 
 
@@ -190,7 +326,7 @@ async def watch_swaps(cfg, on_alert):
                                 continue
                             delay = 2
                             try:
-                                await watcher.process(cid, params["result"], time.monotonic())
+                                await watcher.process(cid, params["result"], time.monotonic(), dispatch_async=True)
                             except Exception:
                                 log.exception("Could not process pool event on chain %s", cid)
                 except Exception as exc:
