@@ -34,7 +34,10 @@ from .positions import Position, PositionStore, decide_exit
 from .ws_watcher import watch_swaps
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 log = logging.getLogger("auto-swap")
+_BLOCK_ALERT_COOLDOWN: dict[tuple[int, str], float] = {}
 
 
 async def send_alert(
@@ -161,8 +164,18 @@ async def evaluate_and_execute_alert(
         )
         if not guard.ok:
             log.info("BLOCKED %s (%s %s): %s", alert.symbol, alert.chain_slug, alert.token_ca, guard.reason)
-            if notify and not guard.reason.startswith("미검증/사칭 CA"):
-                await send_alert(format_report(alert, "🛑", f"차단 — {guard.reason}", cfg), cfg, client, http_client)
+            is_unverified_ca = guard.reason.startswith("미검증/사칭 CA")
+            is_no_discount_dust = (
+                guard.reason.startswith("CEX 대비 할인율 부족")
+                and guard.cex_premium_pct is not None
+                and guard.cex_premium_pct <= 0.0
+            )
+            if notify and not is_unverified_ca and not is_no_discount_dust:
+                bkey = (alert.chain_id, alert.token_ca)
+                now_mono = time.monotonic()
+                if now_mono - _BLOCK_ALERT_COOLDOWN.get(bkey, 0.0) >= 180.0:
+                    _BLOCK_ALERT_COOLDOWN[bkey] = now_mono
+                    await send_alert(format_report(alert, "🛑", f"차단 — {guard.reason}", cfg), cfg, client, http_client)
             return
 
         # Re-check global daily limits atomically immediately before trade execution.
@@ -593,7 +606,7 @@ async def run(replay: int = 0) -> None:
                         alert, cfg, state, positions, http_client, client, cache, ca_cache=ca_cache
                     )
 
-                tasks.append(asyncio.create_task(watch_swaps(cfg, on_swap)))
+                tasks.append(asyncio.create_task(watch_swaps(cfg, on_swap, cex_cache=cache)))
             tasks.append(asyncio.create_task(position_monitor_loop(cfg, positions, client, state, http_client)))
             log.info("Listening for @pachepot_bot alerts in Ingchat (%s) + auto-sell monitor...", INGCHAT_ID)
             await client.run_until_disconnected()

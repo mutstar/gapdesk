@@ -31,6 +31,7 @@ from scripts.auto_swap.parser import SpikeAlert, parse_ingchat_spike_message
 from scripts.auto_swap.positions import Position, PositionStore, decide_exit
 from scripts.auto_swap.ws_watcher import (
     SwapWatcher,
+    V2_SYNC_TOPIC,
     V3_SWAP_TOPIC,
     decode_v2_sync_ratio,
     decode_v3_sqrt_ratio,
@@ -857,6 +858,77 @@ class ExecutionAndRecoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("숫자", tg.send_message.call_args[0][1])
             await bot.handle_saved_command("/pos", cfg, store, tg)
             self.assertIn("수동전용", tg.send_message.call_args[0][1])
+
+    async def test_ws_dust_pool_filtered_while_real_hack_dump_passes_and_no_discount_push_suppressed(self):
+        cfg = BotConfig(tg_api_id=1, tg_api_hash="x", min_ws_quote_usd=2000.0)
+        usdt_bsc = "0x55d398326f99059ff775485246999027b3197955"
+        token = "0x000008d2175f9aeaddb2430c26f8a6f73c5a0000"
+        dust_pool = "0x" + "6a" * 20
+        real_pool = "0x" + "57" * 20
+        emitted = []
+        watcher = SwapWatcher(cfg, session=None, on_alert=AsyncMock(side_effect=emitted.append))
+
+        def v3_ev(pool, amt0, amt1_signed, sqrt_x96, blk):
+            a0 = amt0 & ((1 << 256) - 1)
+            a1 = amt1_signed & ((1 << 256) - 1)
+            return {
+                "address": pool,
+                "topics": [V3_SWAP_TOPIC],
+                "data": "0x" + f"{a0:064x}{a1:064x}{sqrt_x96:064x}{5000:064x}",
+                "blockNumber": hex(blk),
+            }
+
+        # 1) Dust V3 pool ($2 balance + $1.50 swap -> -99% drop) is silently blocked!
+        with patch(
+            "scripts.auto_swap.ws_watcher.resolve_target",
+            AsyncMock(return_value=(token, "UP", 0, "pancakeswap:v3", usdt_bsc, 2 * 10**18)),
+        ):
+            await watcher.process(56, v3_ev(dust_pool, 10**18, -1 * 10**18, 10 * 2**96, 100), now=10.0)
+            await watcher.process(56, v3_ev(dust_pool, 10**18, -2 * 10**18, 1 * 2**96, 101), now=12.0)
+        self.assertEqual(emitted, [])
+
+        # 2) Real hack crash: pool drained down to $50 balance, but draining swap moved $25,000 USDT -> PASSES!
+        with patch(
+            "scripts.auto_swap.ws_watcher.resolve_target",
+            AsyncMock(return_value=(token, "UP", 0, "pancakeswap:v3", usdt_bsc, 50 * 10**18)),
+        ):
+            await watcher.process(56, v3_ev(real_pool, 10**18, -500 * 10**18, 10 * 2**96, 200), now=20.0)
+            await watcher.process(56, v3_ev(real_pool, 10**22, -25000 * 10**18, 1 * 2**96, 201), now=22.0)
+        self.assertEqual(len(emitted), 1)
+        self.assertEqual(emitted[0].symbol, "UP")
+
+        # 3) V2 dust pool ($10 USDT reserve -> -90% drop) is blocked!
+        v2_dust = "0x" + "77" * 20
+        with patch(
+            "scripts.auto_swap.ws_watcher.resolve_target",
+            AsyncMock(return_value=(token, "UP", 0, "pancakeswap:v2", usdt_bsc, 0)),
+        ):
+            ev1 = {"address": v2_dust, "topics": [V2_SYNC_TOPIC], "data": f"0x{100 * 10**18:064x}{100 * 10**18:064x}", "blockNumber": hex(300)}
+            ev2 = {"address": v2_dust, "topics": [V2_SYNC_TOPIC], "data": f"0x{1000 * 10**18:064x}{10 * 10**18:064x}", "blockNumber": hex(301)}
+            await watcher.process(56, ev1, now=30.0)
+            await watcher.process(56, ev2, now=32.0)
+        self.assertEqual(len(emitted), 1)  # Still 1 (V2 dust ignored)
+
+        # 4) Bot suppresses Telegram push for CEX no-discount dust blocks (gap <= 0%), keeps positive gap alerts.
+        alert = SpikeAlert("UP", -99.65, "1min", "dex:pancakeswap:v3:bsc", "bsc", 56, 0.23, token, dust_pool)
+        send_mock = AsyncMock()
+        bot._BLOCK_ALERT_COOLDOWN.clear()
+        with tempfile.TemporaryDirectory() as tmp:
+            state = RiskState(Path(tmp) / "s.json")
+            positions = PositionStore(Path(tmp) / "p.json")
+            with patch("scripts.auto_swap.bot.send_alert", send_mock), \
+                 patch("scripts.auto_swap.bot.evaluate_alert", AsyncMock(return_value=GuardrailResult(
+                     False, "CEX 대비 할인율 부족 (Gate $0.23 · 갭 -1.9% < +10%)", cex_premium_pct=-1.9
+                 ))):
+                await bot.evaluate_and_execute_alert(alert, cfg, state, positions, None, AsyncMock(), None, notify=True)
+            send_mock.assert_not_awaited()
+
+            with patch("scripts.auto_swap.bot.send_alert", send_mock), \
+                 patch("scripts.auto_swap.bot.evaluate_alert", AsyncMock(return_value=GuardrailResult(
+                     False, "CEX 대비 할인율 부족 (Gate $0.25 · 갭 +6.5% < +10%)", cex_premium_pct=6.5
+                 ))):
+                await bot.evaluate_and_execute_alert(alert, cfg, state, positions, None, AsyncMock(), None, notify=True)
+            send_mock.assert_awaited_once()
 
 
 if __name__ == "__main__":

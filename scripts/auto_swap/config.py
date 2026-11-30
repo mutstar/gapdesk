@@ -197,6 +197,7 @@ class BotConfig:
     exploit_drop_pct: float = 90.0
     direct_router_enabled: bool = True
     cex_cache_max_age_sec: float = 15.0
+    min_ws_quote_usd: float = 2000.0
     bridge_timeout_sec: int = 1200
     manual_poll_sec: int = 60
     max_bridge_native_wei: int = 5 * 10**16  # 0.05 native gas token cap for bridge tx.value
@@ -272,6 +273,7 @@ class BotConfig:
             allowlist=allow,
             blocklist=block,
             cex_cache_max_age_sec=float(os.getenv("AUTO_SWAP_CEX_CACHE_MAX_AGE_SEC", "15")),
+            min_ws_quote_usd=float(os.getenv("AUTO_SWAP_MIN_WS_QUOTE_USD", "2000")),
             bridge_timeout_sec=int(os.getenv("AUTO_SWAP_BRIDGE_TIMEOUT_SEC", "1200")),
             manual_poll_sec=int(os.getenv("AUTO_SELL_MANUAL_POLL_SEC", "60")),
             approve_multiplier=max(1.0, float(os.getenv("AUTO_SWAP_APPROVE_MULTIPLIER", "1"))),
