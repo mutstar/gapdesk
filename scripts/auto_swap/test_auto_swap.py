@@ -3,12 +3,14 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
+from eth_abi import decode
 
 from scripts.auto_swap.ca_cache import VerifiedCaCache
 from scripts.auto_swap.config import BotConfig, LIFI_DIAMOND
+from scripts.auto_swap import direct_router
 from scripts.auto_swap.guardrails import RiskState, check_cex_reference, check_pool_liquidity, evaluate_alert
 from scripts.auto_swap.parser import parse_ingchat_spike_message
 from scripts.auto_swap.positions import Position, decide_exit
@@ -337,6 +339,56 @@ class PreflightTests(unittest.IsolatedAsyncioTestCase):
                 liquidity_fn=liquidity, cex_fn=reference,
             ), timeout=3.0)
             self.assertTrue(result.ok, result.reason)
+
+
+class DirectRouterTests(unittest.TestCase):
+    target = "0x" + "11" * 20
+    recipient = "0x" + "22" * 20
+    pool = "0x" + "33" * 20
+
+    def build(self, chain, proto, pay, quote):
+        w3 = Mock()
+        functions = w3.eth.contract.return_value.functions
+        functions.token0.return_value.call.return_value = self.target
+        functions.token1.return_value.call.return_value = quote
+        functions.fee.return_value.call.return_value = 3000
+        with patch.dict(direct_router._pool_tokens, clear=True), patch.dict(direct_router._pool_fees, clear=True):
+            tx = direct_router.build_direct_buy_tx(w3, chain, f"dex:pool:{proto}:chain", self.pool,
+                                                   pay, self.target, 123, self.recipient)
+        if proto == "v4":
+            w3.eth.contract.assert_not_called()
+        return tx
+
+    @patch("scripts.auto_swap.direct_router.time.time", return_value=1000)
+    def test_bsc_v2_paths(self, _clock):
+        pay = "0x55d398326f99059ff775485246999027b3197955"
+        wrapped = direct_router.WRAPPED_NATIVE[56]
+        for quote, path in [(pay, (pay, self.target)), (wrapped, (pay, wrapped, self.target))]:
+            with self.subTest(quote=quote):
+                tx = self.build(56, "v2", pay, quote)
+                self.assertEqual(tx["to"], direct_router.DIRECT_ROUTERS[56, "v2"])
+                self.assertEqual(tx["data"][:10], "0x38ed1739")
+                args = decode(["uint256", "uint256", "address[]", "address", "uint256"],
+                              bytes.fromhex(tx["data"][10:]))
+                self.assertEqual(args, (123, 1, path, self.recipient, 1120))
+
+    def test_eth_v3_single_and_multihop(self):
+        pay = "0xdac17f958d2ee523a2206206994597c13d831ec7"
+        wrapped = direct_router.WRAPPED_NATIVE[1]
+        packed = bytes.fromhex(pay[2:] + "0001f4" + wrapped[2:] + "000bb8" + self.target[2:])
+        for quote, selector, abi, expected in [
+            (pay, "0x04e45aaf", "(address,address,uint24,address,uint256,uint256,uint160)",
+             (pay, self.target, 3000, self.recipient, 123, 1, 0)),
+            (wrapped, "0xb858183f", "(bytes,address,uint256,uint256)", (packed, self.recipient, 123, 1)),
+        ]:
+            with self.subTest(quote=quote):
+                tx = self.build(1, "v3", pay, quote)
+                self.assertEqual(tx["to"], direct_router.DIRECT_ROUTERS[1, "v3"])
+                self.assertEqual(tx["data"][:10], selector)
+                self.assertEqual(decode([abi], bytes.fromhex(tx["data"][10:])), (expected,))
+
+    def test_v4_falls_back(self):
+        self.assertIsNone(self.build(56, "v4", self.recipient, self.recipient))
 
 
 if __name__ == "__main__":

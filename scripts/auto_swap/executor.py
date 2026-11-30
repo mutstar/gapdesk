@@ -19,6 +19,7 @@ from eth_account import Account
 from web3 import Web3
 
 from .config import BotConfig, EVM_CHAINS, LIFI_DIAMOND, NATIVE_TOKEN
+from .direct_router import DIRECT_ROUTERS, build_direct_buy_tx
 from .guardrails import GuardrailResult, RiskState, estimate_gas_usd, fetch_lifi_quote, to_atomic
 from .parser import SpikeAlert
 from .positions import Position
@@ -63,6 +64,10 @@ def _web3(rpc_url: str, timeout: int = 10) -> Web3:
     return Web3(Web3.HTTPProvider(rpc_url, request_kwargs={"timeout": timeout}))
 
 
+class _DirectSimulationFailed(Exception):
+    """The direct swap has not been broadcast and can use the fallback."""
+
+
 def _send_lifi_tx(
     w3: Web3,
     acct: Account,
@@ -72,11 +77,14 @@ def _send_lifi_tx(
     quote: dict[str, Any],
     cfg: BotConfig,
     receipt_logs: list | None = None,
+    *,
+    allowed_spender: str = LIFI_DIAMOND,
 ) -> tuple[bool, str, str | None, str | None]:
-    """Approve ERC-20 if needed, eth_call simulate, sign & broadcast a LI.FI Diamond tx."""
+    """Approve the selected spender, simulate, then sign and broadcast."""
     tx_req = quote.get("transactionRequest") or {}
-    if str(tx_req.get("to", "")).lower() != LIFI_DIAMOND:
-        return False, "LI.FI Diamond 주소 검증 실패", None, None
+    trusted = {router for (cid, _), router in DIRECT_ROUTERS.items() if cid == chain_id}
+    if allowed_spender not in trusted | {LIFI_DIAMOND} or str(tx_req.get("to", "")).lower() != allowed_spender:
+        return False, "라우터 주소 검증 실패", None, None
 
     tx_rpc = cfg.tx_rpc(chain_id)
     tx_w3 = w3 if tx_rpc == cfg.read_rpc(chain_id) else _web3(tx_rpc)
@@ -86,7 +94,7 @@ def _send_lifi_tx(
         return False, f"가스 토큰({EVM_CHAINS[chain_id].gas_symbol}) 잔액 부족", None, None
 
     nonce = w3.eth.get_transaction_count(acct.address, "pending")
-    diamond_cs = Web3.to_checksum_address(LIFI_DIAMOND)
+    spender = Web3.to_checksum_address(allowed_spender)
     approve_hash: str | None = None
 
     if pay_token != NATIVE_TOKEN:
@@ -94,9 +102,9 @@ def _send_lifi_tx(
         bal = token_c.functions.balanceOf(acct.address).call()
         if bal < spend_atomic:
             return False, "결제 스테이블코인 잔액 부족", None, None
-        allowance = token_c.functions.allowance(acct.address, diamond_cs).call()
+        allowance = token_c.functions.allowance(acct.address, spender).call()
         if allowance < spend_atomic:
-            approve_tx = token_c.functions.approve(diamond_cs, spend_atomic).build_transaction({
+            approve_tx = token_c.functions.approve(spender, spend_atomic).build_transaction({
                 "from": acct.address,
                 "chainId": chain_id,
                 "nonce": nonce,
@@ -118,7 +126,7 @@ def _send_lifi_tx(
 
     swap_tx = {
         "from": acct.address,
-        "to": diamond_cs,
+        "to": spender,
         "data": tx_req["data"],
         "value": tx_value,
         "chainId": chain_id,
@@ -127,8 +135,10 @@ def _send_lifi_tx(
         "gasPrice": gas_price,
     }
     try:
-        w3.eth.call({"from": acct.address, "to": diamond_cs, "data": swap_tx["data"], "value": tx_value})
+        w3.eth.call({"from": acct.address, "to": spender, "data": swap_tx["data"], "value": tx_value})
     except Exception as exc:
+        if allowed_spender != LIFI_DIAMOND:
+            raise _DirectSimulationFailed from exc
         return False, f"스왑 사전 시뮬레이션(eth_call) 리버트: {exc}", None, approve_hash
 
     signed = acct.sign_transaction(swap_tx)
@@ -212,9 +222,19 @@ def _execute_sync(
     if has_stable and has_gas:
         if alert.chain_id == 56:
             _maybe_refuel_bsc_bnb(w3_target, acct, cfg)
-        ok, status, tx_hash, app_hash = _send_lifi_tx(
-            w3_target, acct, alert.chain_id, pay_token, buy_atomic, guard.buy_quote or {}, cfg
-        )
+        result = None
+        if cfg.direct_router_enabled and alert.chain_id in (1, 56):
+            direct = build_direct_buy_tx(w3_target, alert.chain_id, alert.dex_tag, alert.pool_id,
+                                         pay_token, alert.token_ca, buy_atomic, acct.address)
+            if direct:
+                try:
+                    result = _send_lifi_tx(w3_target, acct, alert.chain_id, pay_token, buy_atomic,
+                                           {"transactionRequest": direct}, cfg, allowed_spender=direct["router"])
+                except _DirectSimulationFailed:
+                    pass
+        if result is None:
+            result = _send_lifi_tx(w3_target, acct, alert.chain_id, pay_token, buy_atomic, guard.buy_quote or {}, cfg)
+        ok, status, tx_hash, app_hash = result
         if ok:
             state.record_trade(alert.chain_id, alert.token_ca, cfg.buy_usdc)
         exp = f"{chain.explorer}/tx/{tx_hash if tx_hash and tx_hash.startswith('0x') else '0x' + (tx_hash or '')}" if tx_hash else None

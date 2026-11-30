@@ -142,6 +142,7 @@ class BotConfig:
     ws_urls: dict[int, str] = field(default_factory=lambda: DEFAULT_WS_URLS.copy())
     require_verified_ca: bool = True
     exploit_drop_pct: float = 90.0
+    direct_router_enabled: bool = True
 
     def read_rpc(self, chain_id: int) -> str:
         return self.rpc_overrides.get(chain_id) or EVM_CHAINS[chain_id].rpc
@@ -171,6 +172,7 @@ class BotConfig:
             tg_bot_token=os.getenv("TG_BOT_TOKEN", "").strip(),
             tg_chat_id=os.getenv("TG_CHAT_ID", "").strip(),
             dry_run=os.getenv("AUTO_SWAP_DRY_RUN", "1") != "0",
+            direct_router_enabled=os.getenv("AUTO_SWAP_DIRECT_ROUTER", "1") != "0",
             private_key=os.getenv("HOT_WALLET_PRIVATE_KEY", "").strip(),
             buy_usdc=float(os.getenv("AUTO_SWAP_BUY_USDC", "50")),
             max_daily_usdc=float(os.getenv("AUTO_SWAP_MAX_DAILY_USDC", "250")),
