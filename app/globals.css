@@ -244,3 +244,54 @@
 .dexStream small,.dexStream li span{display:block;color:#526a7b;font-size:.76rem}
 .dexStream li details summary{font-size:.75rem;padding:0}
 @media(max-width:610px){.dexStream li{grid-template-columns:1fr 1.2fr}.dexStream li>div:last-child{grid-column:1/-1}}
+
+.explorerSubTabs{display:flex;gap:6px;padding:12px 20px 0;border-bottom:1px solid #dbe8f3;background:#f7fbff}
+.explorerSubTabs button{padding:8px 14px;border-radius:8px 8px 0 0;font-size:.88rem;font-weight:700;color:#4a667e;border:1px solid transparent;border-bottom:0;margin-bottom:-1px}
+.explorerSubTabs button[aria-selected=true]{background:#fff;color:#152e52;border-color:#cbddec}
+.spikePane{border:1px solid #cbddec;background:#fff;border-radius:13px;overflow:hidden;display:flex;flex-direction:column;min-width:0}
+.spikePaneHead{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:16px 18px 12px;border-bottom:1px solid #e0ecf5}
+.spikePaneHead h2{display:flex;align-items:center;gap:7px;font-size:1.05rem;letter-spacing:-.04em;color:#152e52}
+.spikeStatus{display:flex;align-items:center;gap:5px;margin-top:3px;font-size:.76rem;color:#4e6a82}
+.spikeFilterBar{display:grid;gap:8px;padding:10px 14px;background:#f5faff;border-bottom:1px solid #dbe8f3}
+.spikeChipRow{display:flex;flex-wrap:wrap;gap:4px}
+.spikeChipRow button{padding:4px 8px;border-radius:6px;border:1px solid #c5daeb;background:#fff;color:#395872;font-size:.76rem;font-weight:650}
+.spikeChipRow button[aria-pressed=true]{background:#1d4f7a;border-color:#1d4f7a;color:#fff}
+.spikeChipRow button.chipDrop[aria-pressed=true]{background:#a3362b;border-color:#a3362b}
+.spikeChipRow button.chipRise[aria-pressed=true]{background:#156e4b;border-color:#156e4b}
+.spikeInputRow{display:grid;grid-template-columns:84px minmax(0,1fr);gap:8px}
+.spikeInputRow label{display:grid;gap:3px;font-size:.75rem;font-weight:600;color:#3e5c74}
+.spikeInputRow input{border:1px solid #b8d1e4;border-radius:6px;padding:5px 8px;background:#fff;font-size:.82rem;min-width:0}
+.spikeToggleRow{display:flex;flex-wrap:wrap;gap:12px;font-size:.79rem;color:#34526b;font-weight:600}
+.spikeToggleRow label{display:inline-flex;align-items:center;gap:5px;cursor:pointer}
+.spikeList{max-height:76vh;overflow:auto}
+.liveSpikeCard{padding:11px 14px;border-bottom:1px solid #e1edf6;display:grid;gap:5px}
+.liveSpikeCard.freshSpike{border-inline-start:3px solid #2b8a62;background:#fcfffe}
+.liveSpikeTop{display:flex;align-items:center;flex-wrap:wrap;gap:5px 7px}
+.liveSpikeTop strong{font-size:.96rem;color:#152e52}
+.liveSpikeTop time{margin-left:auto;font-size:.74rem;color:#546f85}
+.spikeWinChip{font-size:.7rem;font-weight:650;padding:1px 6px;border-radius:4px;background:#eaf3fb;color:#31597a}
+.liveSpikeVenue{font-size:.79rem;font-weight:600;color:#274a68}
+.liveSpikePrices{display:flex;align-items:center;flex-wrap:wrap;gap:6px;font-size:.8rem;color:#4a6780;font-variant-numeric:tabular-nums}
+.liveSpikePrices b{color:#183b59}
+.spikeCexBox{display:flex;align-items:center;flex-wrap:wrap;gap:5px 8px;padding:6px 8px;border-radius:7px;font-size:.77rem;margin-top:2px;font-variant-numeric:tabular-nums}
+.spikeCexBox.positive{background:#e8f7f0;border:1px solid #a9dec4;color:#14563a}
+.spikeCexBox.neutral{background:#f1f6fb;border:1px solid #cadce9;color:#38566e}
+.spikeCexBox b{font-weight:750}
+.spikeCexBox em{font-style:normal;font-size:.71rem;font-weight:700;padding:1px 5px;border-radius:4px}
+.spikeCexBox .dwOk{background:#d1f0df;color:#115939}
+.spikeCexBox .dwNo{background:#fde4dc;color:#9b2f21}
+.liveSpikeMeta{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin-top:2px}
+.liveSpikeMeta code{font-size:.71rem;color:#4c687e;background:#f0f6fb;padding:2px 6px;border-radius:4px}
+@media(min-width:1000px){
+  .workspace.explorerLiveWorkspace{grid-template-columns:minmax(0,1.35fr) minmax(320px,0.95fr);gap:16px;align-items:start}
+  .workspace.explorerLiveWorkspace>.board{grid-column:1;grid-row:1}
+  .workspace.explorerLiveWorkspace>.spikePane{grid-column:2;grid-row:1}
+  .workspace.explorerLiveWorkspace>.controls{grid-column:1/-1;grid-row:2}
+}
+@media(min-width:1320px){
+  main{max-width:1520px}
+  .workspace.explorerLiveWorkspace{grid-template-columns:228px minmax(0,1.4fr) minmax(340px,0.95fr);gap:16px;align-items:start}
+  .workspace.explorerLiveWorkspace>.controls{grid-column:1;grid-row:1}
+  .workspace.explorerLiveWorkspace>.board{grid-column:2;grid-row:1}
+  .workspace.explorerLiveWorkspace>.spikePane{grid-column:3;grid-row:1}
+}

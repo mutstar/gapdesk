@@ -1,0 +1,21 @@
+[Unit]
+Description=Gapdesk PekoGap Ingchat -> EVM Auto-Swap & Auto-Sell Bot
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=gapdesk
+Group=gapdesk
+WorkingDirectory=/opt/gapdesk/auto-swap
+ExecStart=/opt/gapdesk/auto-swap/venv/bin/python -m scripts.auto_swap.bot
+Restart=always
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/opt/gapdesk/auto-swap/.sites-runtime
+
+[Install]
+WantedBy=multi-user.target

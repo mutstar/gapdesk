@@ -16,8 +16,25 @@ from regional import regional
 OUT = Path(os.getenv("GAPDESK_WIDE_DIR", "/var/lib/gapdesk/cex-wide"))
 LOAD = asyncio.Semaphore(2)
 REQUEST = asyncio.Semaphore(28)
-NETWORK = {"ETH": 1, "ERC20": 1, "BSC": 56, "BEP20": 56, "BASE": 8453, "ARBITRUM": 42161,
-           "ARBITRUMONE": 42161, "OPTIMISM": 10, "POLYGON": 137, "AVAXC": 43114, "SOL": "solana", "TRX": "tron"}
+NETWORK = {
+    "ETH": 1, "ERC20": 1, "ETHEREUM": 1,
+    "BSC": 56, "BEP20": 56, "BNB": 56, "BSCCHAIN": 56,
+    "BASE": 8453, "BASEEVM": 8453,
+    "ARBITRUM": 42161, "ARBITRUMONE": 42161, "ARB": 42161, "ARBEVM": 42161,
+    "OPTIMISM": 10, "OP": 10, "OPETH": 10,
+    "POLYGON": 137, "MATIC": 137, "POL": 137,
+    "AVAXC": 43114, "AVAX_C": 43114, "AVAXCCHAIN": 43114, "AVALANCHE": 43114,
+    "SOL": "solana", "SOLANA": "solana",
+    "TRX": "tron", "TRC20": "tron", "TRON": "tron",
+    "SUI": "sui", "APT": "aptos", "APTOS": "aptos",
+    "TON": "ton", "NEAR": "near", "ADA": "cardano", "CARDANO": "cardano",
+    "ALGO": "algorand", "STARKNET": "starknet", "STRK": "starknet",
+    "LINEA": 59144, "LINEAETH": 59144, "ZKSYNC": 324, "ZKSYNCERA": 324, "ZKSERA": 324,
+    "SCROLL": 534352, "MANTLE": 5000, "MNT": 5000, "BLAST": 81457,
+    "SONIC": 146, "BERA": 80094, "BERACHAIN": 80094, "MONAD": 143,
+    "CELO": 42220, "KAIA": 8217, "KLAY": 8217, "RONIN": 2020,
+    "OPBNB": 204, "FLR": 14, "SEIEVM": 1329, "HYPE": 999, "CHZ2": 88888,
+}
 NATIVE_SPOT = {"kucoin", "gate", "bitget"}
 PRIORITY = ["binance", "okx", "bybit", "upbit", "mexc", "gate", "kraken", "coinbase", "coinone", "htx", "bitmart", "coinex"]
 now_ms = lambda: int(time.time() * 1000)
@@ -52,7 +69,8 @@ def chains(currency):
             if not re.fullmatch("0x[0-9a-fA-F]{40}", ca) or int(ca[2:], 16) == 0:
                 continue
             ca = ca.lower()
-        unique[chain, ca] = [chain, ca]
+        dep, wdr = n.get("deposit"), n.get("withdraw")
+        unique[chain, ca] = [chain, ca, dep, wdr] if (dep is not None or wdr is not None) else [chain, ca]
     return list(unique.values())
 
 

@@ -1,0 +1,203 @@
+"""Configuration and EVM chain registry for Ingchat -> EVM auto-swap."""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+
+ROOT_DIR = Path(__file__).resolve().parents[2]
+RUNTIME_DIR = ROOT_DIR / ".sites-runtime"
+LIFI_DIAMOND = "0x1231deb6f5749ef6ce6943a275a1d3e7486f4eae"
+INGCHAT_ID = -1001996837963
+PACHEPOT_BOT_ID = 6589745182
+FLASHBOTS_FAST_RPC = "https://rpc.flashbots.net/fast"
+
+
+DEFAULT_WS_URLS = {56: "wss://bsc-rpc.publicnode.com", 1: "wss://ethereum-rpc.publicnode.com"}
+
+
+@dataclass(frozen=True)
+class EvmChain:
+    chain_id: int
+    slug: str
+    name: str
+    rpc: str
+    usdc: str
+    usdc_decimals: int
+    usdt: str | None
+    usdt_decimals: int
+    gas_symbol: str
+    explorer: str
+
+
+EVM_CHAINS: dict[int, EvmChain] = {
+    56: EvmChain(56, "bsc", "BNB Chain", "https://bsc-rpc.publicnode.com",
+                 "0x8ac76a51cc950d9822d68b83fe1ad97b32cd580d", 18,
+                 "0x55d398326f99059ff775485246999027b3197955", 18, "BNB", "https://bscscan.com"),
+    1: EvmChain(1, "eth", "Ethereum", "https://ethereum-rpc.publicnode.com",
+                "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", 6,
+                "0xdac17f958d2ee523a2206206994597c13d831ec7", 6, "ETH", "https://etherscan.io"),
+    8453: EvmChain(8453, "base", "Base", "https://mainnet.base.org",
+                   "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913", 6,
+                   None, 6, "ETH", "https://basescan.org"),
+    42161: EvmChain(42161, "arb", "Arbitrum", "https://arb1.arbitrum.io/rpc",
+                    "0xaf88d065e77c8cc2239327c5edb3a432268e5831", 6,
+                    "0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9", 6, "ETH", "https://arbiscan.io"),
+    10: EvmChain(10, "op", "Optimism", "https://mainnet.optimism.io",
+                 "0x0b2c639c533813f4aa9d7837caf62653d097ff85", 6,
+                 "0x94b008aa00579c1307b0ef2c499ad98a8ce58e58", 6, "ETH", "https://optimistic.etherscan.io"),
+    137: EvmChain(137, "polygon", "Polygon", "https://polygon-bor-rpc.publicnode.com",
+                  "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359", 6,
+                  "0xc2132d05d31c914a87c6611c10748aeb04b58e8f", 6, "POL", "https://polygonscan.com"),
+    43114: EvmChain(43114, "avax", "Avalanche", "https://avalanche-c-chain-rpc.publicnode.com",
+                    "0xb97ef9ef8734c71904d8002f8b6bc66dd9c48a6e", 6,
+                    "0x9702230a8ea53601f5cd2dc00fdbc13d4df4a8c7", 6, "AVAX", "https://snowtrace.io"),
+    59144: EvmChain(59144, "linea", "Linea", "https://rpc.linea.build",
+                    "0x176211869ca2b568f2a7d4ee941e073a821ee1ff", 6,
+                    "0xa219439258ca9da29e9cc4ce5596924745e12b93", 6, "ETH", "https://lineascan.build"),
+}
+
+NATIVE_TOKEN = "0x0000000000000000000000000000000000000000"
+
+SLUG_TO_CHAIN_ID: dict[str, int] = {
+    "bsc": 56, "bnb": 56,
+    "eth": 1, "ethereum": 1,
+    "base": 8453,
+    "arb": 42161, "arbitrum": 42161,
+    "op": 10, "optimism": 10,
+    "polygon": 137, "matic": 137,
+    "avax": 43114, "avalanche": 43114,
+    "linea": 59144,
+}
+
+
+def load_env_file(path: Path) -> None:
+    if not path.exists():
+        return
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        os.environ.setdefault(k.strip(), v.strip())
+
+
+@dataclass
+class BotConfig:
+    tg_api_id: int
+    tg_api_hash: str
+    tg_session: Path = field(default_factory=lambda: RUNTIME_DIR / "gapdesk_telegram")
+    tg_report_target: str = "me"
+    tg_bot_token: str = ""
+    tg_chat_id: str = ""
+    dry_run: bool = True
+    private_key: str = ""
+    buy_usdc: float = 50.0
+    max_daily_usdc: float = 250.0
+    max_daily_trades: int = 5
+    token_cooldown_sec: int = 1800
+    min_drop_pct: float = 50.0
+    allowed_windows: tuple[str, ...] = ("1min",)
+    allowed_chains: tuple[int, ...] = (56, 1, 8453, 42161, 10, 137)
+    max_slippage: float = 0.02
+    max_gas_usd: float = 5.0
+    min_roundtrip_ratio: float = 0.70
+    max_supply_inflation_pct: float = 1.0
+    funding_chain_id: int = 56
+    prefer_usdt: bool = True
+    allow_cross_chain_fallback: bool = True
+    refuel_gas_usd: float = 3.0
+    min_bsc_bnb: float = 0.005
+    bsc_bnb_refuel_usd: float = 5.0
+    auto_sell_enabled: bool = True
+    sell_poll_sec: int = 8
+    partial_tp_pct: float = 100.0
+    partial_tp_sell_ratio: float = 0.50
+    trailing_activate_pct: float = 30.0
+    trailing_drop_pct: float = 12.0
+    stop_loss_pct: float = 30.0
+    time_stop_min: int = 20
+    time_stop_min_profit_pct: float = 10.0
+    allowlist: set[str] = field(default_factory=set)
+    blocklist: set[str] = field(default_factory=set)
+    state_file: Path = field(default_factory=lambda: RUNTIME_DIR / "auto-swap-state.json")
+    positions_file: Path = field(default_factory=lambda: RUNTIME_DIR / "auto-swap-positions.json")
+    trade_log: Path = field(default_factory=lambda: RUNTIME_DIR / "auto-swap-trades.jsonl")
+    max_drop_pct: float = 97.0
+    min_pool_liquidity_usd: float = 20000.0
+    require_cex_listing: bool = True
+    min_cex_premium_pct: float = 10.0
+    gas_multiplier: float = 1.5
+    rpc_overrides: dict[int, str] = field(default_factory=dict)
+    tx_rpc_overrides: dict[int, str] = field(default_factory=lambda: {1: FLASHBOTS_FAST_RPC})
+
+    ws_enabled: bool = True
+    ws_urls: dict[int, str] = field(default_factory=lambda: DEFAULT_WS_URLS.copy())
+
+    def read_rpc(self, chain_id: int) -> str:
+        return self.rpc_overrides.get(chain_id) or EVM_CHAINS[chain_id].rpc
+
+    def tx_rpc(self, chain_id: int) -> str:
+        return self.tx_rpc_overrides.get(chain_id) or self.read_rpc(chain_id)
+
+    @classmethod
+    def from_env(cls) -> "BotConfig":
+        load_env_file(RUNTIME_DIR / "telegram.env")
+        load_env_file(RUNTIME_DIR / "auto-swap.env")
+        chains = tuple(
+            int(x.strip()) for x in os.getenv("AUTO_SWAP_CHAINS", "56,1,8453,42161,10,137").split(",") if x.strip()
+        )
+        windows = tuple(
+            x.strip() for x in os.getenv("AUTO_SWAP_WINDOWS", "1min").split(",") if x.strip()
+        )
+        allow = {x.strip().lower() for x in os.getenv("AUTO_SWAP_ALLOWLIST", "").split(",") if x.strip()}
+        block = {x.strip().lower() for x in os.getenv("AUTO_SWAP_BLOCKLIST", "").split(",") if x.strip()}
+        def rpc_settings(prefix: str) -> dict[int, str]:
+            return {cid: url for cid in EVM_CHAINS if (url := os.getenv(f"{prefix}_{cid}", "").strip())}
+
+        return cls(
+            tg_api_id=int(os.environ["TG_API_ID"]),
+            tg_api_hash=os.environ["TG_API_HASH"],
+            tg_report_target=os.getenv("TG_TARGET", "me"),
+            tg_bot_token=os.getenv("TG_BOT_TOKEN", "").strip(),
+            tg_chat_id=os.getenv("TG_CHAT_ID", "").strip(),
+            dry_run=os.getenv("AUTO_SWAP_DRY_RUN", "1") != "0",
+            private_key=os.getenv("HOT_WALLET_PRIVATE_KEY", "").strip(),
+            buy_usdc=float(os.getenv("AUTO_SWAP_BUY_USDC", "50")),
+            max_daily_usdc=float(os.getenv("AUTO_SWAP_MAX_DAILY_USDC", "250")),
+            max_daily_trades=int(os.getenv("AUTO_SWAP_MAX_DAILY_TRADES", "5")),
+            token_cooldown_sec=int(os.getenv("AUTO_SWAP_COOLDOWN_SEC", "1800")),
+            min_drop_pct=float(os.getenv("AUTO_SWAP_MIN_DROP_PCT", "50")),
+            max_drop_pct=float(os.getenv("AUTO_SWAP_MAX_DROP_PCT", "97")),
+            min_pool_liquidity_usd=float(os.getenv("AUTO_SWAP_MIN_LIQUIDITY_USD", "20000")),
+            require_cex_listing=os.getenv("AUTO_SWAP_REQUIRE_CEX", "1") != "0",
+            min_cex_premium_pct=float(os.getenv("AUTO_SWAP_MIN_CEX_PREMIUM_PCT", "10")),
+            allowed_windows=windows,
+            allowed_chains=chains,
+            max_slippage=float(os.getenv("AUTO_SWAP_MAX_SLIPPAGE", "0.02")),
+            max_gas_usd=float(os.getenv("AUTO_SWAP_MAX_GAS_USD", "5")),
+            gas_multiplier=float(os.getenv("AUTO_SWAP_GAS_MULTIPLIER", "1.5")),
+            ws_enabled=os.getenv("AUTO_SWAP_WS_ENABLED", "1") != "0",
+            ws_urls={cid: os.getenv(f"AUTO_SWAP_WS_{cid}") or url for cid, url in DEFAULT_WS_URLS.items()},
+            rpc_overrides=rpc_settings("AUTO_SWAP_RPC"),
+            tx_rpc_overrides={1: FLASHBOTS_FAST_RPC, **rpc_settings("AUTO_SWAP_TX_RPC")},
+            min_roundtrip_ratio=float(os.getenv("AUTO_SWAP_MIN_ROUNDTRIP_RATIO", "0.70")),
+            max_supply_inflation_pct=float(os.getenv("AUTO_SWAP_MAX_SUPPLY_INFLATION_PCT", "1.0")),
+            funding_chain_id=int(os.getenv("AUTO_SWAP_FUNDING_CHAIN", "56")),
+            prefer_usdt=os.getenv("AUTO_SWAP_PREFER_USDT", "1") != "0",
+            allow_cross_chain_fallback=os.getenv("AUTO_SWAP_CROSS_CHAIN_FALLBACK", "1") != "0",
+            refuel_gas_usd=float(os.getenv("AUTO_SWAP_REFUEL_GAS_USD", "3")),
+            min_bsc_bnb=float(os.getenv("AUTO_SWAP_MIN_BSC_BNB", "0.005")),
+            bsc_bnb_refuel_usd=float(os.getenv("AUTO_SWAP_BSC_BNB_REFUEL_USD", "5")),
+            auto_sell_enabled=os.getenv("AUTO_SELL_ENABLED", "1") != "0",
+            sell_poll_sec=int(os.getenv("AUTO_SELL_POLL_SEC", "8")),
+            partial_tp_pct=float(os.getenv("AUTO_SELL_PARTIAL_TP_PCT", "100")),
+            partial_tp_sell_ratio=float(os.getenv("AUTO_SELL_PARTIAL_RATIO", "0.5")),
+            trailing_activate_pct=float(os.getenv("AUTO_SELL_TRAILING_ACTIVATE_PCT", "30")),
+            trailing_drop_pct=float(os.getenv("AUTO_SELL_TRAILING_DROP_PCT", "12")),
+            stop_loss_pct=float(os.getenv("AUTO_SELL_STOP_LOSS_PCT", "30")),
+            time_stop_min=int(os.getenv("AUTO_SELL_TIME_STOP_MIN", "20")),
+            time_stop_min_profit_pct=float(os.getenv("AUTO_SELL_TIME_STOP_MIN_PROFIT_PCT", "10")),
+            allowlist=allow,
+            blocklist=block,
+        )

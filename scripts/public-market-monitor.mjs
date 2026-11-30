@@ -37,15 +37,15 @@ const site = new URL('https://dokdo-gapdesk.awakeant23.chatgpt.site');
 const interval = 30_000;
 mkdirSync(new URL('../.sites-runtime/',import.meta.url),{recursive:true});
 const watch=openWatchRegistry(fileURLToPath(new URL('../.sites-runtime/watch-pools.sqlite',import.meta.url)));
+const resolveKeys=createKeyResolver(watch);
 const venues=createVenueMonitor({registry:watch});
-const eventWatcher=createEventWatcher(watch);
+const eventWatcher=createEventWatcher(watch,{resolveKeys});
 const solanaWatcher=createSolanaWatcher(watch);
 const chainReaders=[
   createMoveAlgoStreams(watch),createCosmosStarkStreams(watch),createStellarStream(watch),
   createHypercoreTrades(watch),createHydrationArchive(watch),createVenueExportStream(watch),
   createMultiversxSwaps(watch),createXrplBooks(watch),createMinswapLedger(watch),
 ];
-const resolveKeys=createKeyResolver(watch);
 const chainSlug=new Map(Object.entries(networks).map(([slug,id])=>[id,slug]));
 const seeded=new Set();
 const readNewPools=createIndexedPoolReader({intervalMs:500});
@@ -154,7 +154,33 @@ async function tick(slot) {
   progress({...config,startedAt:slot,at:Date.now(),complete:false,futures:{rows:[]}});
   const poolPass = async (markets,cex,onMarkets) => {
     const valuation = poolValuationAssets(markets,cex);
-    watch.spikes.setAssets(valuation.map(a=>({...a,slug:chainSlug.get(a.chain)})));
+    watch.spikes.setAssets(valuation.map(a=>({...a,slug:chainSlug.get(a.chain)??String(a.chain)})));
+    const cexByAsset=new Map(),cexBySymbol=new Map();
+    for(const m of cex||[]){
+      if(m.kind!=='CEX'||!(m.ask>0)||!(m.bid>0)||!(m.time>0)||m.quoteReady===false)continue;
+      const venueName=m.name||m.venue;
+      const sym=String(m.symbol||'').trim().toUpperCase();
+      if(sym){
+        const se=cexBySymbol.get(sym)||{symbol:sym,bestBid:null,bestAsk:null};
+        if(!se.bestBid||m.bid>se.bestBid.price)
+          se.bestBid={venue:venueName,price:m.bid,time:m.time,depositOpen:m.depositOpen??null,withdrawOpen:m.withdrawOpen??null};
+        if(!se.bestAsk||m.ask<se.bestAsk.price)
+          se.bestAsk={venue:venueName,price:m.ask,time:m.time,depositOpen:m.depositOpen??null,withdrawOpen:m.withdrawOpen??null};
+        cexBySymbol.set(sym,se);
+      }
+      for(const n of m.networks||[]){
+        const slug=chainSlug.get(n.chain)??(typeof n.chain==='string'?n.chain:null);
+        if(!slug||!n.token)continue;
+        const k=slug+':'+n.token,entry=cexByAsset.get(k)||{slug,token:n.token,bestBid:null,bestAsk:null};
+        if(!entry.bestBid||m.bid>entry.bestBid.price)
+          entry.bestBid={venue:venueName,price:m.bid,time:m.time,depositOpen:n.depositOpen??null,withdrawOpen:n.withdrawOpen??null};
+        if(!entry.bestAsk||m.ask<entry.bestAsk.price)
+          entry.bestAsk={venue:venueName,price:m.ask,time:m.time,depositOpen:n.depositOpen??null,withdrawOpen:n.withdrawOpen??null};
+        cexByAsset.set(k,entry);
+      }
+    }
+    if(cexByAsset.size)watch.spikes.setCexQuotes([...cexByAsset.values()]);
+    if(cexBySymbol.size)watch.spikes.setCexSymbolQuotes([...cexBySymbol.values()]);
     const index = startRegistry(markets,{allowDetails});
     const factories = startFactoryRegistry(markets);
     const known = new Map(index.entries.map(p => [poolKey(p),p]));

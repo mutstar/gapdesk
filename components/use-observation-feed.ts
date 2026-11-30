@@ -34,7 +34,7 @@ export function useObservationFeed(settings:Config,auto:boolean,tick:number,now:
           if(active){accept(frame,true);revision=r.headers.get('X-Observation-Revision')||''}
         }
       }catch{/* Keep the last source-stamped observation until its display limit. */}
-      finally{if(active&&auto)timer=setTimeout(poll,Math.max(1000,start+30000-Date.now()))}
+      finally{if(active&&auto)timer=setTimeout(poll,Math.max(1000,start+5000-Date.now()))}
     }
     void poll();
     return ()=>{active=false;abort.abort();clearTimeout(timer)};

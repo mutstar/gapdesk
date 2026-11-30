@@ -8,6 +8,7 @@ import {solanaActivities} from '../lib/solana-swaps.mjs';
 import {openWatchRegistry} from '../lib/watch-registry.mjs';
 import {indexedTicks} from '../lib/indexed-swaps.mjs';
 import {matchesQualifiedSettings} from '../lib/quote-freshness.mjs';
+import {parseSwapSpikeMeta} from '../lib/spike-cex-gap.mjs';
 
 const net=v4Networks.find(x=>x.chain==='bsc'),pool='0x'+'2'.repeat(64),ace='0xc27a719105a987b4c34116223cae8bd8f4b5def4';
 const stable='0x55d398326f99059ff775485246999027b3197955',at=1700000000000;
@@ -86,4 +87,47 @@ test('execution rows require matching amount and impact settings, live quotes an
   assert.equal(valid(row),true);
   for(const change of [{budget:100},{profit:0.99},{maxImpact:2},{buyQuoteAt:at-45000},{expires:at},{profit:Infinity}])assert.equal(valid({...row,...change}),false);
   assert.equal(valid({side:'down',changePct:-75}),false);
+});
+test('all canonical DEX protocols (including V2) carry idle baseline and attach real-time CEX gap metadata',()=>{
+  const r=openWatchRegistry(':memory:');
+  const v2Pool='0x'+'3'.repeat(40);
+  r.commit([{chain:'bsc',pool:v2Pool,tokens:[stable,ace],venue:'pancakeswap'}]);
+  r.spikes.setAssets([{slug:'bsc',token:ace,symbol:'ACE',decimals:18},{slug:'bsc',token:stable,symbol:'USDT',decimals:18}]);
+  r.spikes.setCexQuotes([{slug:'bsc',token:ace,
+    bestBid:{venue:'Bitget',price:0.95,time:at+180000,depositOpen:true,withdrawOpen:true},
+    bestAsk:{venue:'Bitget',price:0.96,time:at+180000,depositOpen:true,withdrawOpen:true}}]);
+  r.commit([],'block/bsc',1,[{chain:'bsc',pool:v2Pool,protocol:'v2',venue:'pancakeswap',block:1,seq:0,time:at,rawRatio:1}]);
+  r.commit([],'block/bsc',2,[{chain:'bsc',pool:v2Pool,protocol:'v2',venue:'pancakeswap',block:2,seq:0,time:at+180000,rawRatio:4}]);
+  const [alert]=r.spikes.pending();
+  assert.equal(alert.symbol,'ACE');
+  assert.equal(alert.side,'down');
+  assert.equal(alert.changePct,-75);
+  assert.equal(alert.corroborated,true);
+  const meta=parseSwapSpikeMeta(alert.marketId);
+  assert.equal(meta.chain,'bsc');
+  assert.equal(meta.target,ace);
+  assert.equal(meta.cex.venue,'Bitget');
+  assert.equal(meta.cex.price,0.95);
+  assert.equal(meta.cex.gapPct,280);
+  assert.equal(meta.cex.depositOpen,true);
+  assert.equal(meta.cex.symbolOnly,false);
+  r.close();
+});
+test('swap spikes fall back to major CEX symbol quote (Binance/OKX/MEXC/Upbit) when CA quote is absent',()=>{
+  const r=openWatchRegistry(':memory:');
+  const v2Pool='0x'+'4'.repeat(40);
+  r.commit([{chain:'bsc',pool:v2Pool,tokens:[stable,ace],venue:'pancakeswap'}]);
+  r.spikes.setAssets([{slug:'bsc',token:ace,symbol:'ACE',decimals:18},{slug:'bsc',token:stable,symbol:'USDT',decimals:18}]);
+  r.spikes.setCexSymbolQuotes([{symbol:'ACE',
+    bestBid:{venue:'Binance',price:0.9,time:at+180000,depositOpen:null,withdrawOpen:null},
+    bestAsk:{venue:'Binance',price:0.91,time:at+180000,depositOpen:null,withdrawOpen:null}}]);
+  r.commit([],'block/bsc',1,[{chain:'bsc',pool:v2Pool,protocol:'v2',venue:'pancakeswap',block:1,seq:0,time:at,rawRatio:1}]);
+  r.commit([],'block/bsc',2,[{chain:'bsc',pool:v2Pool,protocol:'v2',venue:'pancakeswap',block:2,seq:0,time:at+180000,rawRatio:4}]);
+  const [alert]=r.spikes.pending();
+  assert.equal(alert.corroborated,false);
+  const meta=parseSwapSpikeMeta(alert.marketId);
+  assert.equal(meta.cex.venue,'Binance');
+  assert.equal(meta.cex.gapPct,260);
+  assert.equal(meta.cex.symbolOnly,true);
+  r.close();
 });
