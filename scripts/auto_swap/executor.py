@@ -13,6 +13,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import math
 import os
 import threading
 import time
@@ -23,9 +24,9 @@ from typing import Any, Callable
 import httpx
 from eth_account import Account
 from web3 import Web3
-from web3.exceptions import TimeExhausted
+from web3.exceptions import TransactionNotFound
 
-from .config import BotConfig, EVM_CHAINS, LIFI_DIAMOND, NATIVE_TOKEN, RUNTIME_DIR
+from .config import BotConfig, EVM_CHAINS, LIFI_DIAMOND, NATIVE_TOKEN, RUNTIME_DIR, sanitize_text
 from .direct_router import DIRECT_ROUTERS, build_direct_buy_tx
 from .guardrails import (
     GuardrailResult,
@@ -79,12 +80,19 @@ class _ChainTxCoordinator:
             with _cross_process_lock(lock_dir or RUNTIME_DIR, chain_id):
                 yield
 
-    def next_nonce(self, w3: Web3, wallet: str, chain_id: int) -> int:
+    def next_nonce(self, w3: Web3, wallet: str, chain_id: int, *, pending_nonces: set[int] | None = None) -> int:
         key = (wallet.lower(), chain_id)
         rpc_nonce = int(w3.eth.get_transaction_count(wallet, "pending"))
         with self._guard:
             tracked = self._next_nonce.get(key, 0)
-            return max(rpc_nonce, tracked)
+            return max(rpc_nonce, tracked, max(pending_nonces) + 1 if pending_nonces else 0)
+
+    def reconcile_nonce(self, wallet: str, chain_id: int, confirmed_nonce: int,
+                        active_pending_nonces: set[int] | None = None) -> None:
+        with self._guard:
+            self._next_nonce[wallet.lower(), chain_id] = max(
+                confirmed_nonce, max(active_pending_nonces) + 1 if active_pending_nonces else 0
+            )
 
     def advance_nonce(self, wallet: str, chain_id: int, used_nonce: int) -> None:
         key = (wallet.lower(), chain_id)
@@ -165,6 +173,8 @@ class ExecutionResult:
     sold_atomic: int = 0
     gas_fee_usd: float = 0.0
     from_chain_id: int | None = None
+    already_settled: bool = False
+    nonce: int | None = None
 
 
 def wallet_address_from_key(private_key: str) -> str:
@@ -225,6 +235,73 @@ def _extract_received_atomic(receipt_logs: list[Any], token_addr: str, recipient
     return total
 
 
+def _receipt_or_none(w3, tx_hash):
+    try:
+        return w3.eth.get_transaction_receipt(tx_hash)
+    except TransactionNotFound:
+        return None
+
+
+def _saved_pending_nonces(cfg, wallet, chain_id, exclude_hash=None) -> set[int]:
+    # Standalone refuels and receipt checks have no in-memory RiskState.
+    try:
+        ledger = json.loads(cfg.state_file.read_text(encoding="utf-8"))
+        if not isinstance(ledger, dict):
+            return set()
+    except (FileNotFoundError, OSError, json.JSONDecodeError, ValueError):
+        return set()
+    return {
+        int(rec["nonce"]) for tx_hash, rec in (ledger.get("pending_txs") or {}).items()
+        if isinstance(rec, dict) and tx_hash != exclude_hash and rec.get("nonce") is not None
+        and str(rec.get("wallet", "")).lower() == wallet.lower()
+        and rec.get("from_chain_id", rec.get("chain_id")) == chain_id
+    }
+
+
+def _broadcast_signed(tx_w3, signed, wallet, chain_id, nonce, state, cleanup,
+                      on_before_broadcast=None, on_broadcast=None):
+    """The caller holds the chain lock. Keep the hash inflight until cleanup exits."""
+    def mark(tx_hash):
+        if state is not None:
+            state.mark_inflight(tx_hash)
+            cleanup.callback(state.unmark_inflight, tx_hash)
+
+    raw_hash = getattr(signed, "hash", None)
+    local_hash = "0x" + raw_hash.hex().removeprefix("0x") if isinstance(raw_hash, bytes) else None
+    if local_hash:
+        mark(local_hash)
+        if on_before_broadcast:
+            on_before_broadcast(local_hash, nonce)
+    try:
+        sent = tx_w3.eth.send_raw_transaction(signed.raw_transaction)
+    except Exception as exc:
+        error = sanitize_text(str(exc))
+        rejected = any(reason in error.lower() for reason in (
+            "insufficient funds", "nonce too low", "already known",
+            "replacement transaction underpriced", "intrinsic gas too low",
+        ))
+        if rejected:
+            if local_hash and state is not None:
+                state.drop_pending_tx(local_hash)
+            return None, error
+        if local_hash:
+            _TX_COORDINATOR.advance_nonce(wallet, chain_id, nonce)
+        return local_hash, error
+
+    _TX_COORDINATOR.advance_nonce(wallet, chain_id, nonce)
+    tx_hash = local_hash or "0x" + sent.hex().removeprefix("0x")
+    if not local_hash:
+        mark(tx_hash)
+        if on_before_broadcast:
+            on_before_broadcast(tx_hash, nonce)
+    if on_broadcast:
+        try:
+            on_broadcast(tx_hash)
+        except Exception as exc:
+            log.error("Post-broadcast callback failed for %s: %s", tx_hash, sanitize_text(str(exc)))
+    return tx_hash, None
+
+
 def _send_lifi_tx(
     w3: Web3,
     acct: Account,
@@ -238,6 +315,8 @@ def _send_lifi_tx(
     allowed_spender: str = LIFI_DIAMOND,
     is_cross_chain: bool = False,
     on_broadcast: Callable[[str], None] | None = None,
+    on_before_broadcast: Callable[[str, int], None] | None = None,
+    state: RiskState | None = None,
     prefetched: tuple[int, int, int] | None = None,
     approve_cap_atomic: int | None = None,
 ) -> tuple[bool, str, str | None, str | None, bool]:
@@ -261,8 +340,9 @@ def _send_lifi_tx(
         return False, "음수 tx.value 거부", None, None, False
     if pay_token != NATIVE_TOKEN and not is_cross_chain and tx_value != 0:
         return False, f"동일체인 ERC-20 스왑에 비정상 tx.value 포함 ({tx_value} wei)", None, None, False
-    if is_cross_chain and tx_value > cfg.max_bridge_native_wei:
-        return False, f"크로스체인 네이티브 수수료 상한 초과 ({tx_value} > {cfg.max_bridge_native_wei} wei)", None, None, False
+    bridge_cap = cfg.bridge_native_cap_wei(chain_id)
+    if is_cross_chain and tx_value > bridge_cap:
+        return False, f"크로스체인 네이티브 수수료 상한 초과 ({tx_value} > {bridge_cap} wei)", None, None, False
 
     raw_gas = tx_req.get("gasLimit") or tx_req.get("gas") or "0x7a120"
     gas_limit = _parse_int_hex(raw_gas, 500_000)
@@ -272,112 +352,109 @@ def _send_lifi_tx(
     tx_w3 = w3 if tx_rpc == cfg.read_rpc(chain_id) else _web3(tx_rpc)
     lock_dir = cfg.state_file.parent
 
-    with _TX_COORDINATOR.acquire(acct.address, chain_id, lock_dir=lock_dir):
-        if prefetched is not None:
-            gas_price, native_bal, token_bal = prefetched
-        else:
-            gas_price = int(w3.eth.gas_price * cfg.gas_multiplier)
-            native_bal = int(w3.eth.get_balance(acct.address))
-            token_bal = -1
+    with contextlib.ExitStack() as inflight:
+        with _TX_COORDINATOR.acquire(acct.address, chain_id, lock_dir=lock_dir):
+            if prefetched is not None:
+                gas_price, native_bal, token_bal = prefetched
+            else:
+                gas_price = int(w3.eth.gas_price * cfg.gas_multiplier)
+                native_bal = int(w3.eth.get_balance(acct.address))
+                token_bal = -1
 
-        required_native = tx_value + max(buffered_gas, 250_000) * gas_price
-        if native_bal < required_native:
-            return False, f"가스 토큰({EVM_CHAINS[chain_id].gas_symbol}) 잔액 부족", None, None, False
+            required_native = tx_value + max(buffered_gas, 250_000) * gas_price
+            if native_bal < required_native:
+                return False, f"가스 토큰({EVM_CHAINS[chain_id].gas_symbol}) 잔액 부족", None, None, False
 
-        nonce = _TX_COORDINATOR.next_nonce(w3, acct.address, chain_id)
-        spender = Web3.to_checksum_address(allowed_spender)
-        approve_hash: str | None = None
+            pending = (state.pending_nonces(acct.address, chain_id) if state is not None
+                       else _saved_pending_nonces(cfg, acct.address, chain_id))
+            nonce = _TX_COORDINATOR.next_nonce(w3, acct.address, chain_id, pending_nonces=pending)
+            spender = Web3.to_checksum_address(allowed_spender)
+            approve_hash = None
+            if pay_token != NATIVE_TOKEN:
+                token_c = w3.eth.contract(address=Web3.to_checksum_address(pay_token), abi=ERC20_MIN_ABI)
+                bal = token_bal if token_bal >= 0 else int(token_c.functions.balanceOf(acct.address).call())
+                if bal < spend_atomic:
+                    return False, "결제 스테이블코인 잔액 부족", None, None, False
+                allowance = int(token_c.functions.allowance(acct.address, spender).call())
+                if allowance < spend_atomic:
+                    if native_bal < required_native + 180_000 * gas_price:
+                        return False, "스왑 및 approve 가스 잔액 부족", None, None, False
+                    target = int(spend_atomic * cfg.approve_multiplier) if cfg.approve_multiplier > 1 else spend_atomic
+                    target = max(spend_atomic, min(target, approve_cap_atomic or target))
+                    for amount in ([0, target] if allowance else [target]):
+                        approve_tx = token_c.functions.approve(spender, amount).build_transaction({
+                            "from": acct.address, "chainId": chain_id, "nonce": nonce,
+                            "gas": 90_000, "gasPrice": gas_price,
+                        })
+                        approve_hash, error = _send_approval(
+                            w3, tx_w3, acct, approve_tx, nonce, chain_id, pay_token, cfg, state,
+                        )
+                        if error:
+                            return False, error, None, approve_hash, False
+                        nonce += 1
+                    if int(w3.eth.get_balance(acct.address)) < required_native:
+                        return False, "approve 후 스왑 가스 잔액 부족", None, approve_hash, False
 
-        if pay_token != NATIVE_TOKEN:
-            token_c = w3.eth.contract(address=Web3.to_checksum_address(pay_token), abi=ERC20_MIN_ABI)
-            bal = token_bal if token_bal >= 0 else int(token_c.functions.balanceOf(acct.address).call())
-            if bal < spend_atomic:
-                return False, "결제 스테이블코인 잔액 부족", None, None, False
-            allowance = int(token_c.functions.allowance(acct.address, spender).call())
-            if allowance < spend_atomic:
-                # Non-standard ERC-20 (e.g. Ethereum mainnet USDT) reverts when changing non-zero allowance directly.
-                if allowance > 0:
-                    reset_tx = token_c.functions.approve(spender, 0).build_transaction({
-                        "from": acct.address,
-                        "chainId": chain_id,
-                        "nonce": nonce,
-                        "gas": 90_000,
-                        "gasPrice": gas_price,
-                    })
-                    signed_reset = acct.sign_transaction(reset_tx)
-                    reset_bytes = tx_w3.eth.send_raw_transaction(signed_reset.raw_transaction)
-                    _TX_COORDINATOR.advance_nonce(acct.address, chain_id, nonce)
-                    nonce += 1
-                    try:
-                        reset_rec = w3.eth.wait_for_transaction_receipt(reset_bytes, timeout=60)
-                    except (TimeExhausted, TimeoutError, OSError) as exc:
-                        return False, f"ERC-20 approve(0) 영수증 타임아웃 ({exc})", None, reset_bytes.hex(), False
-                    if reset_rec.status != 1:
-                        return False, "ERC-20 approve(0) 리셋 실패", None, reset_bytes.hex(), False
+            swap_tx = {
+                "from": acct.address, "to": spender, "data": tx_req["data"], "value": tx_value,
+                "chainId": chain_id, "nonce": nonce, "gas": buffered_gas, "gasPrice": gas_price,
+            }
+            try:
+                w3.eth.call({"from": acct.address, "to": spender, "data": swap_tx["data"], "value": tx_value})
+            except Exception as exc:
+                if allowed_spender != LIFI_DIAMOND:
+                    raise _DirectSimulationFailed from None
+                return False, f"스왑 사전 시뮬레이션(eth_call) 리버트: {sanitize_text(str(exc))}", None, approve_hash, False
 
-                target_allowance = spend_atomic
-                if cfg.approve_multiplier > 1.0:
-                    expanded = int(spend_atomic * cfg.approve_multiplier)
-                    target_allowance = min(expanded, approve_cap_atomic) if approve_cap_atomic else expanded
-                    target_allowance = max(spend_atomic, target_allowance)
+            signed = acct.sign_transaction(swap_tx)
+            tx_hash, error = _broadcast_signed(
+                tx_w3, signed, acct.address, chain_id, nonce, state, inflight, on_before_broadcast, on_broadcast,
+            )
+            if error is not None:
+                return False, error, tx_hash, approve_hash, tx_hash is not None
 
-                approve_tx = token_c.functions.approve(spender, target_allowance).build_transaction({
-                    "from": acct.address,
-                    "chainId": chain_id,
-                    "nonce": nonce,
-                    "gas": 90_000,
-                    "gasPrice": gas_price,
-                })
-                signed_app = acct.sign_transaction(approve_tx)
-                app_bytes = tx_w3.eth.send_raw_transaction(signed_app.raw_transaction)
-                approve_hash = app_bytes.hex()
-                _TX_COORDINATOR.advance_nonce(acct.address, chain_id, nonce)
-                nonce += 1
-                try:
-                    rec = w3.eth.wait_for_transaction_receipt(app_bytes, timeout=60)
-                except (TimeExhausted, TimeoutError, OSError) as exc:
-                    return False, f"ERC-20 approve 영수증 타임아웃 ({exc})", None, approve_hash, False
-                if rec.status != 1:
-                    return False, "ERC-20 approve 트랜잭션 실패", None, approve_hash, False
-
-        swap_tx = {
-            "from": acct.address,
-            "to": spender,
-            "data": tx_req["data"],
-            "value": tx_value,
-            "chainId": chain_id,
-            "nonce": nonce,
-            "gas": buffered_gas,
-            "gasPrice": gas_price,
-        }
         try:
-            w3.eth.call({"from": acct.address, "to": spender, "data": swap_tx["data"], "value": tx_value})
+            receipt = w3.eth.wait_for_transaction_receipt(tx_hash, timeout=90)
         except Exception as exc:
-            if allowed_spender != LIFI_DIAMOND:
-                raise _DirectSimulationFailed from exc
-            return False, f"스왑 사전 시뮬레이션(eth_call) 리버트: {exc}", None, approve_hash, False
+            return False, f"PENDING(영수증 지연: {sanitize_text(str(exc))})", tx_hash, approve_hash, True
 
-        signed = acct.sign_transaction(swap_tx)
-        tx_bytes = tx_w3.eth.send_raw_transaction(signed.raw_transaction)
-        tx_hash = tx_bytes.hex()
-        _TX_COORDINATOR.advance_nonce(acct.address, chain_id, nonce)
+        if receipt_logs is not None:
+            receipt_logs.extend(receipt.logs)
+        ok = receipt.status == 1
+        return ok, ("체결 완료" if ok else "온체인 리버트"), tx_hash, approve_hash, False
 
-    # Persist broadcast TX immediately outside the chain lock before waiting for confirmation.
-    if on_broadcast is not None:
+
+def _send_approval(w3, tx_w3, acct, tx, nonce, chain_id, token, cfg, state):
+    meta = {"wallet": acct.address, "from_chain_id": chain_id, "nonce": nonce, "tx_rpc": cfg.tx_rpc(chain_id)}
+
+    def register(tx_hash, used_nonce):
+        if state is not None:
+            state.register_pending_tx(tx_hash, chain_id, token, 0.0, side="approve", meta=meta)
+
+    with contextlib.ExitStack() as inflight:
+        tx_hash, error = _broadcast_signed(
+            tx_w3, acct.sign_transaction(tx), acct.address, chain_id, nonce, state, inflight, register,
+        )
+        if error is not None:
+            return tx_hash, f"ERC-20 approve 전송 미확인: {error}"
         try:
-            on_broadcast(tx_hash)
+            receipt = w3.eth.wait_for_transaction_receipt(tx_hash, timeout=60)
+            ok = receipt.status == 1
         except Exception as exc:
-            log.error("Failed to persist broadcast pending tx %s: %s", tx_hash, exc)
-
-    try:
-        receipt = w3.eth.wait_for_transaction_receipt(tx_bytes, timeout=90)
-    except (TimeExhausted, TimeoutError, OSError) as exc:
-        return False, f"PENDING(영수증 지연: {exc})", tx_hash, approve_hash, True
-
-    if receipt_logs is not None:
-        receipt_logs.extend(receipt.logs)
-    ok = receipt.status == 1
-    return ok, ("체결 완료" if ok else "온체인 리버트"), tx_hash, approve_hash, False
+            status = _pending_receipt_status(w3, tx_hash, chain_id, meta, cfg)
+            if status["state"] == "dropped":
+                active = (state.pending_nonces(acct.address, chain_id) if state is not None
+                          else _saved_pending_nonces(cfg, acct.address, chain_id))
+                _TX_COORDINATOR.reconcile_nonce(acct.address, chain_id, status["confirmed_nonce"], active - {nonce})
+                if state is not None:
+                    state.settle_pending_tx(tx_hash, False)
+                return tx_hash, f"ERC-20 approve 전송 취소: {status['reason']}"
+            if status["state"] not in {"confirmed", "reverted"}:
+                return tx_hash, f"ERC-20 approve 영수증 미확인: {sanitize_text(str(exc))}"
+            ok = status["state"] == "confirmed"
+        if state is not None:
+            state.settle_pending_tx(tx_hash, ok)
+        return tx_hash, None if ok else "ERC-20 approve 트랜잭션 실패"
 
 
 def _probe_local_funds(
@@ -425,6 +502,15 @@ def _maybe_refuel_bsc_bnb(w3_bsc: Web3, acct: Account, cfg: BotConfig) -> None:
         pass
 
 
+async def maybe_refuel_bsc_bnb_async(cfg: BotConfig) -> None:
+    if cfg.dry_run or not cfg.private_key:
+        return
+    try:
+        await asyncio.to_thread(_maybe_refuel_bsc_bnb, _web3(cfg.read_rpc(56)), Account.from_key(cfg.private_key), cfg)
+    except Exception as exc:
+        log.warning("BSC gas refuel failed: %s", sanitize_text(str(exc)))
+
+
 def _explorer_url(chain_id: int, tx_hash: str | None) -> str | None:
     if not tx_hash:
         return None
@@ -437,6 +523,7 @@ def _execute_sync(
     guard: GuardrailResult,
     cfg: BotConfig,
     state: RiskState,
+    reservation_id: str | None = None,
 ) -> ExecutionResult:
     chain = EVM_CHAINS[alert.chain_id]
     if cfg.dry_run:
@@ -462,36 +549,56 @@ def _execute_sync(
         w3_target, acct.address, pay_token, buy_atomic, cfg.gas_multiplier
     )
 
+    spend_usd = cfg.buy_usdc
+    pending_meta = {
+        "symbol": alert.symbol, "pay_token": pay_token, "pay_decimals": pay_decimals,
+        "manual_only": guard.exploit_mode, "wallet": acct.address,
+        "principal_usd": cfg.buy_usdc, "refuel_usd": 0.0, "nonce": None,
+        "cross_chain": False, "from_chain_id": alert.chain_id, "tx_rpc": cfg.tx_rpc(alert.chain_id),
+        "gas_usd": float(guard.buy_gas_usd or 0.0),
+    }
+
+    def register_buy(tx_hash: str, nonce: int) -> None:
+        pending_meta["nonce"] = nonce
+        with state._state_lock:
+            state.register_pending_tx(tx_hash, alert.chain_id, alert.token_ca, spend_usd, side="buy", meta=pending_meta)
+            if reservation_id is not None:
+                state.release_reservation(reservation_id)
+
+    def log_broadcast(tx_hash: str) -> None:
+        _append_log(cfg, {
+            "ts": int(time.time()), "mode": "live_broadcast", "cross_chain": pending_meta["cross_chain"],
+            "from_chain": pending_meta["from_chain_id"], "to_chain": alert.chain_id, "chain_id": alert.chain_id,
+            "symbol": alert.symbol, "token_ca": alert.token_ca, "buy_usdc": cfg.buy_usdc,
+            "spent_usd": spend_usd, "tx_hash": tx_hash,
+        })
+
+    def settle_buy(tx_hash, ok, is_pending) -> bool:
+        if is_pending:
+            return False
+        if tx_hash:
+            settled = state.settle_pending_tx(tx_hash, ok, actual_usdc=spend_usd)
+            if settled is not None:
+                return False
+            if state.is_settled(tx_hash):
+                return True
+        if ok:
+            state.record_trade(alert.chain_id, alert.token_ca, spend_usd)
+        return False
+
     # Path 1: Fast same-chain execution when target chain has both stablecoin and gas.
     if has_stable and has_gas:
         receipt_logs: list[Any] = []
-        pending_meta = {
-            "symbol": alert.symbol,
-            "pay_token": pay_token,
-            "pay_decimals": pay_decimals,
-            "manual_only": guard.exploit_mode,
-            "cross_chain": False,
-            "from_chain_id": alert.chain_id,
-            "gas_usd": float(guard.buy_gas_usd or 0.0),
-        }
-
-        def on_buy_broadcast(tx_hash: str) -> None:
-            state.register_pending_tx(
-                tx_hash, alert.chain_id, alert.token_ca, cfg.buy_usdc, side="buy", meta=pending_meta
-            )
-            _append_log(cfg, {
-                "ts": int(time.time()), "mode": "live_broadcast", "cross_chain": False,
-                "symbol": alert.symbol, "chain_id": alert.chain_id, "token_ca": alert.token_ca,
-                "buy_usdc": cfg.buy_usdc, "tx_hash": tx_hash,
-            })
-
         result = None
         if cfg.direct_router_enabled and alert.chain_id in (1, 56):
             quote_min_out = int(((guard.buy_quote or {}).get("estimate") or {}).get("toAmountMin") or "0")
             direct = build_direct_buy_tx(
                 w3_target, alert.chain_id, alert.dex_tag, alert.pool_id,
                 pay_token, alert.token_ca, buy_atomic, acct.address,
-                min_amount_out=quote_min_out,
+                min_amount_out=quote_min_out, max_slippage=cfg.max_slippage,
+                pool_meta=(*alert.pool_tokens, alert.pool_fee) if (
+                    alert.pool_tokens is not None and alert.verified_proto and f":{alert.verified_proto}:" in alert.dex_tag
+                ) else None,
             )
             if direct:
                 try:
@@ -499,7 +606,7 @@ def _execute_sync(
                         w3_target, acct, alert.chain_id, pay_token, buy_atomic,
                         {"transactionRequest": direct}, cfg, receipt_logs,
                         allowed_spender=direct["router"],
-                        on_broadcast=on_buy_broadcast,
+                        state=state, on_before_broadcast=register_buy, on_broadcast=log_broadcast,
                         prefetched=prefetched,
                         approve_cap_atomic=daily_cap_atomic,
                     )
@@ -509,7 +616,7 @@ def _execute_sync(
             result = _send_lifi_tx(
                 w3_target, acct, alert.chain_id, pay_token, buy_atomic,
                 guard.buy_quote or {}, cfg, receipt_logs,
-                on_broadcast=on_buy_broadcast,
+                state=state, on_before_broadcast=register_buy, on_broadcast=log_broadcast,
                 prefetched=prefetched,
                 approve_cap_atomic=daily_cap_atomic,
             )
@@ -518,13 +625,7 @@ def _execute_sync(
         received_token_atomic = (
             _extract_received_atomic(receipt_logs, alert.token_ca, acct.address) if ok else 0
         )
-        if not is_pending:
-            if tx_hash:
-                settled = state.settle_pending_tx(tx_hash, ok, actual_usdc=cfg.buy_usdc)
-                if settled is None and ok:
-                    state.record_trade(alert.chain_id, alert.token_ca, cfg.buy_usdc)
-            elif ok:
-                state.record_trade(alert.chain_id, alert.token_ca, cfg.buy_usdc)
+        already_settled = settle_buy(tx_hash, ok, is_pending)
 
         exp = _explorer_url(alert.chain_id, tx_hash)
         _append_log(cfg, {
@@ -533,12 +634,10 @@ def _execute_sync(
             "buy_usdc": cfg.buy_usdc, "received_token_atomic": received_token_atomic,
             "tx_hash": tx_hash, "approve_tx_hash": app_hash, "explorer": exp,
         })
-        # Refuel BSC BNB AFTER trade submission so snipe latency is unaffected.
-        if alert.chain_id == 56 and not is_pending:
-            _maybe_refuel_bsc_bnb(w3_target, acct, cfg)
         return ExecutionResult(
             ok, False, f"동일체인 {status}", tx_hash, app_hash, exp, False,
             pending=is_pending, received_token_atomic=received_token_atomic,
+            already_settled=already_settled, nonce=pending_meta["nonce"],
             gas_fee_usd=float(guard.buy_gas_usd or 0.0), from_chain_id=alert.chain_id,
         )
 
@@ -554,7 +653,12 @@ def _execute_sync(
 
     refuel_usd = cfg.refuel_gas_usd if not has_gas else 0.0
     total_hub_usd = cfg.buy_usdc + refuel_usd
-    limit_err = state.check_limits(alert.chain_id, alert.token_ca, cfg, spend_usd=total_hub_usd)
+    # Check and extend the reservation atomically, including destination gas.
+    with state._state_lock:
+        limit_err = state.check_limits(alert.chain_id, alert.token_ca, cfg, spend_usd=total_hub_usd,
+                                       exclude_reservation_id=reservation_id)
+        if not limit_err and reservation_id is not None:
+            state.reserve_buy(reservation_id, total_hub_usd)
     if limit_err:
         return ExecutionResult(False, False, f"크로스체인 한도 초과: {limit_err}", cross_chain=True)
 
@@ -581,70 +685,47 @@ def _execute_sync(
                 cross_chain=True,
             )
         to_token_meta = (xquote.get("action") or {}).get("toToken") or {}
-        if "decimals" in to_token_meta and to_token_meta["decimals"] is not None:
-            decimals = int(to_token_meta["decimals"])
-            if not 0 <= decimals <= 36:
-                return ExecutionResult(False, False, "크로스체인 토큰 decimals 오류", cross_chain=True)
-            if guard.cex_price and guard.cex_price > 0:
-                quantity = int(xquote["estimate"]["toAmountMin"]) / (10 ** decimals)
-                premium = (guard.cex_price * quantity / cfg.buy_usdc - 1.0) * 100.0
-                if not premium >= cfg.min_cex_premium_pct:
-                    return ExecutionResult(False, False, "크로스체인 CEX 프리미엄 부족", cross_chain=True)
-        elif guard.exploit_mode:
-            return ExecutionResult(False, False, "크로스체인 토큰 decimals 미확인", cross_chain=True)
+        if cfg.require_cex_listing or guard.exploit_mode:
+            raw_decimals = to_token_meta.get("decimals")
+            if not str(raw_decimals).isascii() or not str(raw_decimals).isdigit() or not 0 <= int(raw_decimals) <= 36:
+                return ExecutionResult(False, False, "크로스체인 토큰 decimals 미확인", cross_chain=True)
+            if not guard.cex_price or not math.isfinite(guard.cex_price) or guard.cex_price <= 0:
+                return ExecutionResult(False, False, "크로스체인 CEX 가격 미확인", cross_chain=True)
+            quantity = int(xquote["estimate"]["toAmountMin"]) / (10 ** int(raw_decimals))
+            premium = (guard.cex_price * quantity / cfg.buy_usdc - 1.0) * 100.0
+            if quantity <= 0 or not math.isfinite(premium) or not premium >= cfg.min_cex_premium_pct:
+                return ExecutionResult(False, False, "크로스체인 CEX 프리미엄 부족", cross_chain=True)
 
         action_from_amount = (xquote.get("action") or {}).get("fromAmount")
         spend_hub_atomic = int(action_from_amount) if action_from_amount else total_hub_atomic
-        if spend_hub_atomic > total_hub_atomic:
+        if not 0 < spend_hub_atomic <= total_hub_atomic:
             return ExecutionResult(False, False, "크로스체인 요구 투입금이 한도 초과", cross_chain=True)
     except Exception as exc:
-        return ExecutionResult(False, False, f"BSC USDT 크로스체인(+가스충전) 견적 실패: {exc}", cross_chain=True)
+        return ExecutionResult(False, False, f"BSC USDT 크로스체인(+가스충전) 견적 실패: {sanitize_text(str(exc))}", cross_chain=True)
 
-    pending_meta = {
-        "symbol": alert.symbol,
-        "pay_token": pay_token,
-        "pay_decimals": pay_decimals,
-        "manual_only": guard.exploit_mode,
-        "cross_chain": True,
-        "from_chain_id": hub.chain_id,
-        "gas_usd": float(x_gas_usd + refuel_usd),
-    }
-
-    def on_xchain_broadcast(tx_hash: str) -> None:
-        state.register_pending_tx(
-            tx_hash, alert.chain_id, alert.token_ca, total_hub_usd, side="buy", meta=pending_meta
-        )
-        _append_log(cfg, {
-            "ts": int(time.time()), "mode": "live_broadcast", "cross_chain": True,
-            "from_chain": hub.chain_id, "to_chain": alert.chain_id, "symbol": alert.symbol,
-            "token_ca": alert.token_ca, "spent_usd": total_hub_usd, "tx_hash": tx_hash,
-        })
+    spend_usd = spend_hub_atomic / 10**hub_decimals
+    pending_meta.update(cross_chain=True, from_chain_id=hub.chain_id, tx_rpc=cfg.tx_rpc(hub.chain_id),
+                        gas_usd=float(x_gas_usd + refuel_usd), refuel_usd=refuel_usd)
 
     ok, status, tx_hash, app_hash, is_pending = _send_lifi_tx(
         w3_hub, acct, hub.chain_id, hub_token, spend_hub_atomic, xquote, cfg,
-        is_cross_chain=True, on_broadcast=on_xchain_broadcast, approve_cap_atomic=hub_cap_atomic,
+        is_cross_chain=True, state=state, on_before_broadcast=register_buy, on_broadcast=log_broadcast,
+        approve_cap_atomic=hub_cap_atomic,
     )
-    if not is_pending:
-        if tx_hash:
-            settled = state.settle_pending_tx(tx_hash, ok, actual_usdc=total_hub_usd)
-            if settled is None and ok:
-                state.record_trade(alert.chain_id, alert.token_ca, total_hub_usd)
-        elif ok:
-            state.record_trade(alert.chain_id, alert.token_ca, total_hub_usd)
+    already_settled = settle_buy(tx_hash, ok, is_pending)
 
     exp = _explorer_url(hub.chain_id, tx_hash)
     gas_note = f" + {chain.gas_symbol} 가스 ${refuel_usd:.1f}" if refuel_usd > 0 else ""
     _append_log(cfg, {
         "ts": int(time.time()), "mode": "live", "cross_chain": True, "ok": ok, "pending": is_pending,
         "from_chain": hub.chain_id, "to_chain": alert.chain_id, "symbol": alert.symbol,
-        "token_ca": alert.token_ca, "spent_usd": total_hub_usd, "refuel_gas_usd": refuel_usd,
+        "token_ca": alert.token_ca, "spent_usd": spend_usd, "refuel_gas_usd": refuel_usd,
         "tx_hash": tx_hash, "approve_tx_hash": app_hash, "explorer": exp,
     })
-    if cfg.funding_chain_id == 56 and not is_pending:
-        _maybe_refuel_bsc_bnb(w3_hub, acct, cfg)
     return ExecutionResult(
         ok, False, f"BSC USDT→{chain.name}{gas_note} {status}", tx_hash, app_hash, exp, True,
         pending=is_pending, gas_fee_usd=float(x_gas_usd + refuel_usd), from_chain_id=hub.chain_id,
+        already_settled=already_settled, nonce=pending_meta["nonce"],
     )
 
 
@@ -670,7 +751,7 @@ def _refuel_chain_sync(target_chain_id: int, usd_amount: float, cfg: BotConfig) 
             slippage=0.01,
         ))
     except Exception as exc:
-        return ExecutionResult(False, cfg.dry_run, f"가스 충전 견적 실패: {exc}", cross_chain=target.chain_id != hub.chain_id)
+        return ExecutionResult(False, cfg.dry_run, f"가스 충전 견적 실패: {sanitize_text(str(exc))}", cross_chain=target.chain_id != hub.chain_id)
 
     min_native = int(q["estimate"]["toAmountMin"]) / 1e18
     if cfg.dry_run:
@@ -697,29 +778,31 @@ async def execute_swap(
     guard: GuardrailResult,
     cfg: BotConfig,
     state: RiskState,
+    reservation_id: str | None = None,
 ) -> ExecutionResult:
-    return await asyncio.to_thread(_execute_sync, alert, guard, cfg, state)
+    return await asyncio.to_thread(_execute_sync, alert, guard, cfg, state, reservation_id)
 
 
 async def refuel_chain_gas(target_chain_id: int, usd_amount: float, cfg: BotConfig) -> ExecutionResult:
     return await asyncio.to_thread(_refuel_chain_sync, target_chain_id, usd_amount, cfg)
 
 
-def _effective_position_balance(wallet_bal: int, pos: Position) -> int:
-    if wallet_bal <= 0:
+def _effective_position_balance(wallet_bal: int, pos: Position, other_allocated_atomic: int = 0) -> int:
+    if pos.cross_chain and pos.bought_atomic <= 0:
         return 0
+    avail = max(0, wallet_bal - max(0, other_allocated_atomic))
     if pos.remaining_atomic > 0:
-        return min(wallet_bal, pos.remaining_atomic)
-    return wallet_bal
+        return min(avail, pos.remaining_atomic)
+    return avail
 
 
-def _quote_position_sync(pos: Position, cfg: BotConfig) -> tuple[int, float, dict[str, Any] | None]:
+def _quote_position_sync(pos: Position, cfg: BotConfig, other_allocated_atomic: int = 0) -> tuple[int, float, dict[str, Any] | None]:
     """Read live ERC-20 balance (bounded to position allocation) and fetch live LI.FI sell quote."""
     wallet = wallet_address_from_key(cfg.private_key)
     w3 = _web3(cfg.read_rpc(pos.chain_id), timeout=8)
     token_c = w3.eth.contract(address=Web3.to_checksum_address(pos.token_ca), abi=ERC20_MIN_ABI)
     wallet_bal = int(token_c.functions.balanceOf(Web3.to_checksum_address(wallet)).call())
-    bal = _effective_position_balance(wallet_bal, pos)
+    bal = _effective_position_balance(wallet_bal, pos, other_allocated_atomic)
     if bal <= 0:
         return 0, 0.0, None
     q = asyncio.run(_quote_sync_wrapper(
@@ -743,6 +826,7 @@ def _sell_position_sync(
     full_quote: dict[str, Any] | None = None,
     state: RiskState | None = None,
     is_partial_tp: bool = False,
+    other_allocated_atomic: int = 0,
 ) -> ExecutionResult:
     if cfg.dry_run:
         _append_log(cfg, {
@@ -759,7 +843,7 @@ def _sell_position_sync(
 
     token_c = w3.eth.contract(address=Web3.to_checksum_address(pos.token_ca), abi=ERC20_MIN_ABI)
     wallet_bal = int(token_c.functions.balanceOf(acct.address).call())
-    bal = _effective_position_balance(wallet_bal, pos)
+    bal = _effective_position_balance(wallet_bal, pos, other_allocated_atomic)
     if bal <= 0:
         return ExecutionResult(False, False, "보유 수량 0 (이미 매도됨)")
 
@@ -770,6 +854,7 @@ def _sell_position_sync(
         full_quote is not None
         and sell_ratio >= 0.999
         and cfg.max_slippage >= sell_slippage
+        and str((full_quote.get("action") or {}).get("fromAmount") or "") == str(sell_atomic)
     )
     quote = full_quote if can_reuse else None
     if quote is None:
@@ -784,7 +869,7 @@ def _sell_position_sync(
                 slippage=sell_slippage,
             ))
         except Exception as exc:
-            return ExecutionResult(False, False, f"매도 견적 실패: {exc}")
+            return ExecutionResult(False, False, f"매도 견적 실패: {sanitize_text(str(exc))}")
 
     sell_gas_usd = 0.0
     try:
@@ -792,11 +877,21 @@ def _sell_position_sync(
     except Exception:
         sell_gas_usd = 0.0
 
-    def on_sell_broadcast(tx_hash: str) -> None:
+    used_nonce = None
+
+    def register_sell(tx_hash: str, nonce: int) -> None:
+        nonlocal used_nonce
+        used_nonce = nonce
         if state is not None:
             state.register_pending_tx(
                 tx_hash, pos.chain_id, pos.token_ca, 0.0, side="sell",
                 meta={
+                    "wallet": acct.address,
+                    "nonce": nonce,
+                    "tx_rpc": cfg.tx_rpc(pos.chain_id),
+                    "from_chain_id": pos.chain_id,
+                    "principal_usd": pos.cost_usd,
+                    "refuel_usd": 0.0,
                     "pos_id": pos.id,
                     "ratio": sell_ratio,
                     "sold_atomic": sell_atomic,
@@ -811,10 +906,12 @@ def _sell_position_sync(
     receipt_logs: list[Any] = []
     ok, status, tx_hash, app_hash, is_pending = _send_lifi_tx(
         w3, acct, pos.chain_id, pos.token_ca, sell_atomic, quote, cfg, receipt_logs,
-        on_broadcast=on_sell_broadcast,
+        state=state, on_before_broadcast=register_sell,
     )
+    already_settled = False
     if state is not None and tx_hash and not is_pending:
-        state.settle_pending_tx(tx_hash, ok)
+        settled = state.settle_pending_tx(tx_hash, ok)
+        already_settled = settled is None and state.is_settled(tx_hash)
 
     received_atomic = _extract_received_atomic(receipt_logs, pos.pay_token, acct.address) if ok else 0
     received_usd = received_atomic / (10 ** pos.pay_decimals)
@@ -830,21 +927,62 @@ def _sell_position_sync(
         ok, False, f"{int(sell_ratio * 100)}% 매도 {status} (수령 ${received_usd:.2f})",
         tx_hash, app_hash, exp, received_usd=received_usd, pending=is_pending,
         sold_atomic=sell_atomic if ok else 0, gas_fee_usd=sell_gas_usd if ok else 0.0,
+        already_settled=already_settled, nonce=used_nonce,
     )
 
 
-def _check_pending_tx_sync(record: dict[str, Any], cfg: BotConfig) -> dict[str, Any]:
-    """Query on-chain receipt for a pending TX without blocking."""
-    tx_hash = record["tx_hash"]
-    tx_chain_id = int(record.get("from_chain_id") or record["chain_id"])
-    w3 = _web3(cfg.read_rpc(tx_chain_id), timeout=8)
+def _pending_receipt_status(w3, tx_hash, chain_id, record, cfg) -> dict[str, Any]:
     try:
-        receipt = w3.eth.get_transaction_receipt(tx_hash)
-    except Exception:
-        return {"state": "pending"}
-    if receipt is None:
-        return {"state": "pending"}
-    wallet = wallet_address_from_key(cfg.private_key)
+        receipt = _receipt_or_none(w3, tx_hash)
+        if receipt is None:
+            reason = None
+            relay_error = None
+            if chain_id == 1 and "flashbots" in str(record.get("tx_rpc") or cfg.tx_rpc(1)).lower():
+                try:
+                    response = httpx.get(f"https://protect.flashbots.net/tx/{tx_hash}", timeout=5.0)
+                    response.raise_for_status()
+                    fb_status = str(response.json().get("status") or "").upper()
+                    if fb_status in {"FAILED", "CANCELLED"}:
+                        reason = fb_status
+                except Exception as exc:
+                    relay_error = sanitize_text(str(exc))
+            nonce = record.get("nonce")
+            if reason or nonce is not None:
+                wallet = record.get("wallet") or wallet_address_from_key(cfg.private_key)
+                confirmed = int(w3.eth.get_transaction_count(wallet, "latest"))
+                if reason or confirmed > int(nonce):
+                    # A block may have landed between the receipt and nonce reads.
+                    receipt = _receipt_or_none(w3, tx_hash)
+                    if receipt is None:
+                        return {"state": "dropped", "reason": reason or "nonce_superseded", "confirmed_nonce": confirmed}
+            if receipt is None:
+                if relay_error is not None:
+                    return {"state": "rpc_error", "error": relay_error}
+                return {"state": "pending"}
+        return {"state": "confirmed" if receipt.status == 1 else "reverted", "receipt": receipt}
+    except Exception as exc:
+        return {"state": "rpc_error", "error": sanitize_text(str(exc))}
+
+
+def _check_pending_tx_sync(record: dict[str, Any], cfg: BotConfig, *, defer_nonce_reset: bool = False) -> dict[str, Any]:
+    tx_hash = record["tx_hash"]
+    chain_id = int(record.get("from_chain_id") or record["chain_id"])
+    try:
+        w3 = _web3(cfg.read_rpc(chain_id), timeout=8)
+        result = _pending_receipt_status(w3, tx_hash, chain_id, record, cfg)
+        if result["state"] == "dropped":
+            if not defer_nonce_reset:
+                wallet = record.get("wallet") or wallet_address_from_key(cfg.private_key)
+                with _TX_COORDINATOR.acquire(wallet, chain_id, cfg.state_file.parent):
+                    active = _saved_pending_nonces(cfg, wallet, chain_id, exclude_hash=tx_hash)
+                    _TX_COORDINATOR.reconcile_nonce(wallet, chain_id, result["confirmed_nonce"], active)
+            return {"state": "dropped", "reason": result["reason"]}
+        if "receipt" not in result:
+            return result
+        receipt = result["receipt"]
+        wallet = record.get("wallet") or wallet_address_from_key(cfg.private_key)
+    except Exception as exc:
+        return {"state": "rpc_error", "error": sanitize_text(str(exc))}
     ok = receipt.status == 1
     logs = list(getattr(receipt, "logs", []) or [])
     if record.get("side") == "buy":
@@ -862,33 +1000,68 @@ def _check_pending_tx_sync(record: dict[str, Any], cfg: BotConfig) -> dict[str, 
     }
 
 
-async def check_pending_tx(record: dict[str, Any], cfg: BotConfig) -> dict[str, Any]:
-    return await asyncio.to_thread(_check_pending_tx_sync, record, cfg)
+async def check_pending_tx(record: dict[str, Any], cfg: BotConfig, *, defer_nonce_reset: bool = False) -> dict[str, Any]:
+    return await asyncio.to_thread(_check_pending_tx_sync, record, cfg, defer_nonce_reset=defer_nonce_reset)
 
 
-async def check_bridge_status(
+async def check_bridge_status_detail(
     http_client: httpx.AsyncClient,
     tx_hash: str,
     from_chain_id: int,
     to_chain_id: int,
-) -> str:
-    """Query LI.FI /v1/status for cross-chain bridge delivery: PENDING | DONE | FAILED | UNKNOWN."""
+) -> dict[str, Any]:
+    detail = {"status": "UNKNOWN", "substatus": "", "receiving_tx": None, "received_amount": 0}
     try:
         r = await http_client.get(
             "https://li.quest/v1/status",
             params={"txHash": tx_hash, "fromChain": str(from_chain_id), "toChain": str(to_chain_id)},
             timeout=8.0,
         )
-        if r.status_code != 200:
-            return "UNKNOWN"
-        status = str(r.json().get("status", "UNKNOWN")).upper()
-        return status if status in {"PENDING", "DONE", "FAILED", "NOT_FOUND"} else "UNKNOWN"
+        if r.status_code == 404:
+            detail["status"] = "NOT_FOUND"
+        elif r.status_code == 200:
+            body = r.json()
+            status = str(body.get("status", "UNKNOWN")).upper()
+            substatus = str(body.get("substatus") or "").upper()
+            detail["substatus"] = substatus
+            if status in {"PENDING", "DONE", "FAILED", "NOT_FOUND"}:
+                detail["status"] = status
+            receiving = body.get("receiving") or {}
+            detail["receiving_tx"] = receiving.get("txHash")
+            if substatus == "REFUNDED":
+                detail["status"] = "FAILED"
+            elif substatus != "PARTIAL":
+                detail["received_amount"] = max(0, int(str(receiving.get("amount") or 0)))
     except Exception:
-        return "UNKNOWN"
+        pass
+    return detail
 
 
-async def quote_position_value(pos: Position, cfg: BotConfig) -> tuple[int, float, dict[str, Any] | None]:
-    return await asyncio.to_thread(_quote_position_sync, pos, cfg)
+def _extract_tx_received_sync(chain_id: int, tx_hash: str, token_addr: str, cfg: BotConfig) -> int:
+    if not tx_hash or not cfg.private_key:
+        return 0
+    try:
+        w3 = _web3(cfg.read_rpc(chain_id), timeout=8)
+        receipt = _receipt_or_none(w3, tx_hash)
+        if receipt is None or receipt.status != 1:
+            return 0
+        wallet = wallet_address_from_key(cfg.private_key)
+        return _extract_received_atomic(list(getattr(receipt, "logs", []) or []), token_addr, wallet)
+    except Exception:
+        return 0
+
+
+async def extract_tx_received_atomic(chain_id: int, tx_hash: str, token_addr: str, cfg: BotConfig) -> int:
+    return await asyncio.to_thread(_extract_tx_received_sync, chain_id, tx_hash, token_addr, cfg)
+
+
+async def check_bridge_status(http_client: httpx.AsyncClient, tx_hash: str, from_chain_id: int, to_chain_id: int) -> str:
+    detail = await check_bridge_status_detail(http_client, tx_hash, from_chain_id, to_chain_id)
+    return detail["status"]
+
+
+async def quote_position_value(pos: Position, cfg: BotConfig, other_allocated_atomic: int = 0) -> tuple[int, float, dict[str, Any] | None]:
+    return await asyncio.to_thread(_quote_position_sync, pos, cfg, other_allocated_atomic)
 
 
 async def sell_position(
@@ -899,7 +1072,8 @@ async def sell_position(
     full_quote: dict[str, Any] | None = None,
     state: RiskState | None = None,
     is_partial_tp: bool = False,
+    other_allocated_atomic: int = 0,
 ) -> ExecutionResult:
     return await asyncio.to_thread(
-        _sell_position_sync, pos, sell_ratio, cfg, reason, full_quote, state, is_partial_tp
+        _sell_position_sync, pos, sell_ratio, cfg, reason, full_quote, state, is_partial_tp, other_allocated_atomic
     )

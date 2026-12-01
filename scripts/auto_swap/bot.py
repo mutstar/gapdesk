@@ -16,13 +16,16 @@ import uuid
 import httpx
 from telethon import TelegramClient, events
 
+from . import executor
 from .ca_cache import VerifiedCaCache
 from .cex_cache import CexPriceCache
-from .config import BotConfig, EVM_CHAINS, INGCHAT_ID, PACHEPOT_BOT_ID
+from .config import BotConfig, EVM_CHAINS, INGCHAT_ID, PACHEPOT_BOT_ID, sanitize_text
 from .executor import (
-    check_bridge_status,
+    check_bridge_status_detail,
     check_pending_tx,
     execute_swap,
+    extract_tx_received_atomic,
+    maybe_refuel_bsc_bnb_async,
     quote_position_value,
     refuel_chain_gas,
     sell_position,
@@ -38,6 +41,8 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 log = logging.getLogger("auto-swap")
 _BLOCK_ALERT_COOLDOWN: dict[tuple[int, str], float] = {}
+_PENDING_WARNED_AT: dict[str, float] = {}
+_REFUEL_TASKS: set[asyncio.Task] = set()
 
 
 async def send_alert(
@@ -68,7 +73,8 @@ async def send_alert(
             if r.status_code == 200:
                 return
         except Exception as exc:
-            log.warning("Bot API push failed, falling back to Saved Messages: %s", exc)
+            error = sanitize_text(str(exc).replace(cfg.tg_bot_token, "<REDACTED>"))
+            log.warning("Bot API push failed, falling back to Saved Messages: %s", error)
     if cfg.tg_report_target:
         await client.send_message(cfg.tg_report_target, text)
 
@@ -144,6 +150,21 @@ def _new_position(
     )
 
 
+def _finalize_buy_position(positions: PositionStore, pos: Position) -> bool:
+    # Both callers run on the event loop. No await separates the check and insertion.
+    tx_key = pos.buy_tx_hash.lower().removeprefix("0x")
+    if tx_key and any(p.buy_tx_hash.lower().removeprefix("0x") == tx_key for p in positions.positions.values()):
+        return False
+    positions.add(pos)
+    return True
+
+
+def _schedule_refuel(cfg: BotConfig) -> None:
+    task = asyncio.create_task(maybe_refuel_bsc_bnb_async(cfg))
+    _REFUEL_TASKS.add(task)
+    task.add_done_callback(_REFUEL_TASKS.discard)
+
+
 async def evaluate_and_execute_alert(
     alert: SpikeAlert,
     cfg: BotConfig,
@@ -173,22 +194,47 @@ async def evaluate_and_execute_alert(
             if notify and not is_unverified_ca and not is_no_discount_dust:
                 bkey = (alert.chain_id, alert.token_ca)
                 now_mono = time.monotonic()
+                if len(_BLOCK_ALERT_COOLDOWN) > 1000:
+                    for key, last in list(_BLOCK_ALERT_COOLDOWN.items()):
+                        if now_mono - last > 180:
+                            del _BLOCK_ALERT_COOLDOWN[key]
                 if now_mono - _BLOCK_ALERT_COOLDOWN.get(bkey, 0.0) >= 180.0:
                     _BLOCK_ALERT_COOLDOWN[bkey] = now_mono
                     await send_alert(format_report(alert, "🛑", f"차단 — {guard.reason}", cfg), cfg, client, http_client)
             return
 
         # Re-check global daily limits atomically immediately before trade execution.
+        res_id = uuid.uuid4().hex
         async with state.execution_lock:
-            limit_err = state.check_limits(alert.chain_id, alert.token_ca, cfg)
-            if limit_err:
-                log.info("BLOCKED %s (%s %s): %s", alert.symbol, alert.chain_slug, alert.token_ca, limit_err)
-                return
-            res = await execute_swap(alert, guard, cfg, state)
+            with state._state_lock:
+                limit_err = state.check_limits(alert.chain_id, alert.token_ca, cfg)
+                if limit_err:
+                    log.info("BLOCKED %s (%s %s): %s", alert.symbol, alert.chain_slug, alert.token_ca, limit_err)
+                    return
+                state.reserve_buy(res_id, cfg.buy_usdc)
+
+        cancelled = False
+        try:
+            worker = asyncio.create_task(execute_swap(alert, guard, cfg, state, reservation_id=res_id))
+            try:
+                res = await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                # The signing thread is still running. Book its result before releasing the token lock.
+                cancelled = True
+                res = await worker
+        finally:
+            state.release_reservation(res_id)
+
+        if res.already_settled:
+            if cancelled:
+                raise asyncio.CancelledError
+            return
 
         rt = f"왕복 회수율 {(guard.roundtrip_ratio or 0) * 100:.1f}% · 예상 가스 ${guard.buy_gas_usd or 0:.2f}"
         if guard.exploit_mode:
-            rt = f"{guard.reason} · 예상 가스 ${guard.buy_gas_usd:.2f}"
+            rt = f"{guard.reason} · 예상 가스 ${guard.buy_gas_usd or 0:.2f}"
+        if cancelled and not res.executed:
+            raise asyncio.CancelledError
         if res.dry_run:
             log.info("DRY-RUN PASS %s (%s): %s", alert.symbol, alert.token_ca, rt)
             if notify:
@@ -225,8 +271,10 @@ async def evaluate_and_execute_alert(
                 buy_tx_hash=res.tx_hash or "",
                 from_chain_id=res.from_chain_id,
             )
-            async with positions.sell_lock:
-                positions.add(pos)
+            if _finalize_buy_position(positions, pos) and (alert.chain_id == 56 or res.from_chain_id == 56):
+                _schedule_refuel(cfg)
+            if cancelled:
+                raise asyncio.CancelledError
             log.info("EXECUTED %s (%s): %s", alert.symbol, alert.token_ca, res.explorer_url)
             if notify:
                 summary = (
@@ -261,8 +309,10 @@ def record_sale(
     pos.fees_usd += gas_fee_usd
     if ratio < 0.999:
         positions.record_partial_sale(pos.id, ratio, sold_atomic=sold_atomic, is_partial_tp=is_partial_tp)
-        return ""
-    positions.close(pos.id)
+        if not pos.closed:
+            return ""
+    else:
+        positions.close(pos.id)
     gross_pnl = pos.realized_usd - pos.cost_usd
     net_pnl = gross_pnl - pos.fees_usd
     pct = f"{100 * net_pnl / pos.cost_usd:+.2f}%" if pos.cost_usd > 0 else "—"
@@ -274,6 +324,21 @@ def record_sale(
     )
 
 
+def _settle_dropped_tx(rec: dict, cfg: BotConfig, state: RiskState) -> bool:
+    wallet = rec.get("wallet") or wallet_address_from_key(cfg.private_key)
+    chain_id = int(rec.get("from_chain_id") or rec["chain_id"])
+    tx_hash = rec["tx_hash"]
+    with executor._TX_COORDINATOR.acquire(wallet, chain_id, cfg.state_file.parent):
+        if state.is_inflight(tx_hash) or state.is_settled(tx_hash):
+            return False
+        w3 = executor._web3(cfg.read_rpc(chain_id), timeout=8)
+        confirmed = int(w3.eth.get_transaction_count(wallet, "latest"))
+        if state.settle_pending_tx(tx_hash, False) is None:
+            return False
+        executor._TX_COORDINATOR.reconcile_nonce(wallet, chain_id, confirmed, state.pending_nonces(wallet, chain_id))
+        return True
+
+
 async def reconcile_pending_txs(
     cfg: BotConfig,
     state: RiskState,
@@ -281,66 +346,172 @@ async def reconcile_pending_txs(
     client: TelegramClient,
     http_client: httpx.AsyncClient | None = None,
 ) -> None:
-    """Check on-chain status of any timed-out or post-restart pending transactions."""
+    """Apply confirmed receipts once. Keep ambiguous transactions reserved across outages."""
     if cfg.dry_run or not cfg.private_key:
         return
-    for rec in state.pending_txs():
+    records = state.pending_txs()
+    for key in _PENDING_WARNED_AT.keys() - {r.get("tx_hash") for r in records}:
+        del _PENDING_WARNED_AT[key]
+    for rec in records:
         tx_hash = rec.get("tx_hash")
-        if not tx_hash:
+        if not tx_hash or state.is_inflight(tx_hash):
             continue
-        status = await check_pending_tx(rec, cfg)
+        status = await check_pending_tx(rec, cfg, defer_nonce_reset=True)
+        if state.is_inflight(tx_hash) or state.is_settled(tx_hash):
+            continue
         tx_state = status.get("state")
-        if tx_state == "pending":
-            # Drop stale unconfirmed records older than 30 min with an alert so budget isn't locked forever.
-            if time.time() - float(rec.get("created_at", 0)) > 1800:
-                state.settle_pending_tx(tx_hash, False)
-                await send_alert(
-                    f"⚠️ *[PekoGap 미확정 TX 만료]*\n`{tx_hash}` (30분 초과 미체결 — 온체인 직접 확인 필요)",
-                    cfg, client, http_client,
-                )
+        if tx_state == "dropped":
+            try:
+                dropped = await asyncio.to_thread(_settle_dropped_tx, rec, cfg, state)
+            except Exception as exc:
+                tx_state = "rpc_error"
+                status["error"] = sanitize_text(str(exc))
+            else:
+                if dropped:
+                    await send_alert(
+                        f"⚠️ *[PekoGap TX 취소 확인]*\n`{tx_hash}` · {status.get('reason', 'dropped')}",
+                        cfg, client, http_client,
+                    )
+                continue
+        if tx_state in {"pending", "rpc_error"}:
+            age = time.time() - float(rec.get("created_at", 0))
+            now = time.monotonic()
+            if age > 1800 and now - _PENDING_WARNED_AT.get(tx_hash, float("-inf")) >= 1800:
+                _PENDING_WARNED_AT[tx_hash] = now
+                reason = "RPC 조회 오류" if tx_state == "rpc_error" else "영수증 미확인"
+                await send_alert(f"⚠️ *[PekoGap 미확정 TX]*\n`{tx_hash}` · {reason} (30분 초과, 추적 중)",
+                                 cfg, client, http_client)
+            continue
+        if tx_state not in {"confirmed", "reverted"}:
             continue
 
         confirmed = tx_state == "confirmed"
-        settled = state.settle_pending_tx(tx_hash, confirmed)
-        if settled is None:
+        if rec.get("side") == "sell" and confirmed:
+            pos_id = rec.get("pos_id")
+            if not pos_id:
+                continue
+            async with positions.position_lock(pos_id):
+                if state.is_inflight(tx_hash) or state.is_settled(tx_hash):
+                    continue
+                settled = state.settle_pending_tx(tx_hash, True)
+                pos = positions.positions.get(pos_id)
+                if settled is None or pos is None or pos.closed:
+                    continue
+                message = record_sale(
+                    positions, pos, float(settled.get("ratio", 1.0)), float(status.get("received_usd", 0.0)),
+                    str(settled.get("reason", "지연 체결 복구")), sold_atomic=int(settled.get("sold_atomic", 0)),
+                    is_partial_tp=bool(settled.get("is_partial_tp", False)), gas_fee_usd=float(settled.get("gas_usd", 0.0)),
+                )
+            if message:
+                await send_alert(message, cfg, client, http_client)
             continue
-        if settled.get("side") == "buy" and confirmed:
-            pos = _new_position(
-                symbol=str(settled.get("symbol", "UNKNOWN")),
-                chain_id=int(settled["chain_id"]),
-                token_ca=str(settled["token_ca"]),
-                pay_token=str(settled.get("pay_token", "")),
-                pay_decimals=int(settled.get("pay_decimals", 18)),
-                cost_usd=cfg.buy_usdc,
-                manual_only=bool(settled.get("manual_only", False)),
-                bought_atomic=int(status.get("received_token_atomic", 0)),
-                fees_usd=float(settled.get("gas_usd", 0.0)),
-                cross_chain=bool(settled.get("cross_chain", False)),
-                buy_tx_hash=tx_hash,
-                from_chain_id=settled.get("from_chain_id"),
-            )
-            async with positions.sell_lock:
-                positions.add(pos)
-            await send_alert(
-                f"✅ *[PekoGap 지연 체결 복구]*\n*{pos.symbol}* 포지션 자동 등록 완료\nTX: `{tx_hash}`",
-                cfg, client, http_client,
-            )
-        elif settled.get("side") == "sell" and confirmed:
-            pos_id = settled.get("pos_id")
-            async with positions.sell_lock:
-                pos = positions.positions.get(pos_id) if pos_id else None
-                if pos and not pos.closed:
-                    settlement = record_sale(
-                        positions, pos,
-                        float(settled.get("ratio", 1.0)),
-                        float(status.get("received_usd", 0.0)),
-                        str(settled.get("reason", "지연 체결 복구")),
-                        sold_atomic=int(settled.get("sold_atomic", 0)),
-                        is_partial_tp=bool(settled.get("is_partial_tp", False)),
-                        gas_fee_usd=float(settled.get("gas_usd", 0.0)),
-                    )
-                    if settlement:
-                        await send_alert(settlement, cfg, client, http_client)
+
+        settled = state.settle_pending_tx(tx_hash, confirmed)
+        if settled is None or settled.get("side") != "buy" or not confirmed:
+            continue
+        pos = _new_position(
+            symbol=str(settled.get("symbol", "UNKNOWN")), chain_id=int(settled["chain_id"]),
+            token_ca=str(settled["token_ca"]), pay_token=str(settled.get("pay_token", "")),
+            pay_decimals=int(settled.get("pay_decimals", 18)),
+            cost_usd=float(settled.get("principal_usd", settled.get("usdc", cfg.buy_usdc))),
+            manual_only=bool(settled.get("manual_only", False)), bought_atomic=int(status.get("received_token_atomic", 0)),
+            fees_usd=float(settled.get("gas_usd", 0.0)), cross_chain=bool(settled.get("cross_chain", False)),
+            buy_tx_hash=tx_hash, from_chain_id=settled.get("from_chain_id"),
+        )
+        if _finalize_buy_position(positions, pos):
+            if pos.chain_id == 56 or pos.from_chain_id == 56:
+                _schedule_refuel(cfg)
+            await send_alert(f"✅ *[PekoGap 지연 체결 복구]*\n*{pos.symbol}* 포지션 등록 완료\nTX: `{tx_hash}`",
+                             cfg, client, http_client)
+
+
+async def _poll_position(pos, cfg, positions, state, hc) -> str | None:
+    # Caller owns this position's lock. Return notifications for delivery after release.
+    if pos.closed or (state is not None and state.has_pending_sell(pos.id)):
+        return None
+    now = time.time()
+    if pos.manual_only and now - pos.last_checked_at < cfg.manual_poll_sec:
+        return None
+    if pos.cross_chain and pos.bought_atomic <= 0:
+        interval = cfg.manual_poll_sec if pos.manual_only else 30
+        if not pos.buy_tx_hash or pos.bridge_status == "FAILED" or now - pos.bridge_checked_at < interval:
+            return None
+        detail = await check_bridge_status_detail(
+            hc, pos.buy_tx_hash, pos.from_chain_id or cfg.funding_chain_id, pos.chain_id,
+        )
+        now = time.time()
+        previous = pos.bridge_status
+        pos.bridge_status = detail["status"]
+        pos.bridge_checked_at = pos.last_checked_at = now
+        if pos.bridge_status == "DONE":
+            if not pos.bridge_done_at:
+                pos.bridge_done_at = now
+            received = int(detail.get("received_amount") or 0)
+            if received <= 0 and detail.get("receiving_tx"):
+                received = await extract_tx_received_atomic(pos.chain_id, str(detail["receiving_tx"]), pos.token_ca, cfg)
+            if received > 0:
+                pos.bought_atomic = pos.remaining_atomic = received
+        timed_out = now - pos.opened_at > cfg.bridge_timeout_sec and pos.bridge_status in {"PENDING", "UNKNOWN"}
+        partial_done = pos.bridge_status == "DONE" and str(detail.get("substatus") or "").upper() == "PARTIAL"
+        warn = pos.bridge_status in {"FAILED", "NOT_FOUND"} or timed_out or partial_done
+        notify = warn and (not pos.bridge_alerted or pos.bridge_status != previous)
+        if notify:
+            pos.bridge_alerted = True
+        positions.save()
+        if notify:
+            tag = f"{pos.bridge_status}/PARTIAL" if partial_done else pos.bridge_status
+            return f"⚠️ *[PekoGap 브릿지 확인 필요]*\n*{pos.symbol}* · `{tag}` · TX: `{pos.buy_tx_hash}`"
+        if pos.bought_atomic <= 0:
+            return None
+
+    if not cfg.auto_sell_enabled and not pos.manual_only:
+        return None
+    other = positions.allocated_atomic_for_token(pos.chain_id, pos.token_ca, exclude_pos_id=pos.id)
+    pos.last_checked_at = now
+    bal, val_usd, quote = await quote_position_value(pos, cfg, other_allocated_atomic=other)
+    if bal <= 0:
+        if pos.manual_only:
+            positions.save()
+            return None
+        if pos.cross_chain:
+            can_close = pos.bridge_done_at > 0 and now - pos.bridge_done_at > 60
+        else:
+            can_close = now - pos.opened_at > 90
+        if can_close:
+            positions.close(pos.id)
+            return f"ℹ️ *[PekoGap 포지션 종료]*\n*{pos.symbol}* 보유 잔액 0 확인으로 추적 종료"
+        return None
+
+    if pos.remaining_atomic <= 0 and not pos.cross_chain:
+        pos.bought_atomic = pos.remaining_atomic = bal
+    decision = decide_exit(pos, val_usd, cfg, now=now)
+    pos.peak_pnl_pct = decision.peak_pnl_pct
+    pos.last_pnl_pct = decision.pnl_pct
+    pos.last_value_usd = val_usd
+    positions.save()
+    if pos.manual_only or decision.action != "sell":
+        return None
+
+    log.info("AUTO-SELL %s (%s): %s", pos.symbol, pos.token_ca, decision.reason)
+    res = await sell_position(
+        pos, decision.ratio, cfg, decision.reason,
+        full_quote=quote if decision.ratio >= 0.999 else None, state=state, is_partial_tp=decision.is_partial_tp,
+        other_allocated_atomic=positions.allocated_atomic_for_token(pos.chain_id, pos.token_ca, exclude_pos_id=pos.id),
+    )
+    if res.already_settled:
+        return None
+    if res.executed:
+        settlement = record_sale(
+            positions, pos, decision.ratio, res.received_usd, decision.reason,
+            sold_atomic=res.sold_atomic, is_partial_tp=decision.is_partial_tp, gas_fee_usd=res.gas_fee_usd,
+        )
+        if settlement:
+            return settlement
+    icon = "💰" if res.executed else ("⏳" if res.pending else ("🧪" if res.dry_run else "⚠️"))
+    return (
+        f"{icon} *[PekoGap 자동 매도]*\n*{pos.symbol}* (`{EVM_CHAINS[pos.chain_id].name}`)\n"
+        f"사유: {decision.reason}\n결과: {res.status}" + (f"\n{res.explorer_url}" if res.explorer_url else "")
+    )
 
 
 async def position_monitor_loop(
@@ -350,128 +521,23 @@ async def position_monitor_loop(
     state: RiskState | None = None,
     http_client: httpx.AsyncClient | None = None,
 ) -> None:
-    """Poll open positions every sell_poll_sec and trigger partial TP / trailing stop / SL / time stop."""
     own_http = http_client is None
     hc = http_client or httpx.AsyncClient()
     try:
         while True:
-            try:
-                if state is not None and state.pending_txs():
+            if state is not None:
+                try:
                     await reconcile_pending_txs(cfg, state, positions, client, hc)
-
-                open_list = positions.open_positions()
-                for pos in open_list:
-                    now = time.time()
-                    # Throttle manual_only polling to reduce LI.FI rate-limit consumption.
-                    if pos.manual_only and (now - pos.last_checked_at) < max(cfg.sell_poll_sec, cfg.manual_poll_sec):
-                        continue
-
-                    async with positions.sell_lock:
-                        if pos.closed or (not cfg.auto_sell_enabled and not pos.manual_only):
-                            continue
-                        try:
-                            bal, val_usd, sell_q = await quote_position_value(pos, cfg)
-                        except Exception as exc:
-                            log.debug("Position quote error %s: %s", pos.symbol, exc)
-                            pos.last_checked_at = time.time()
-                            positions.save()
-                            continue
-
-                        now = time.time()
-                        if bal <= 0:
-                            # Never auto-close manual_only positions on empty balance (e.g. pending bridge/CEX move).
-                            if pos.manual_only:
-                                pos.last_checked_at = now
-                                if pos.cross_chain and pos.buy_tx_hash and not pos.bridge_alerted and (now - pos.opened_at) > cfg.bridge_timeout_sec:
-                                    bstatus = await check_bridge_status(
-                                        hc, pos.buy_tx_hash, pos.from_chain_id or cfg.funding_chain_id, pos.chain_id
-                                    )
-                                    pos.bridge_checked_at = now
-                                    if bstatus in {"FAILED", "PENDING", "UNKNOWN"}:
-                                        pos.bridge_alerted = True
-                                        await send_alert(
-                                            f"⚠️ *[PekoGap 브릿지 지연/실패 확인 필요]*\n*{pos.symbol}* ({EVM_CHAINS[pos.chain_id].name})\n상태: `{bstatus}` · TX: `{pos.buy_tx_hash}`",
-                                            cfg, client, hc,
-                                        )
-                                positions.save()
-                                continue
-
-                            if pos.cross_chain:
-                                # Check LI.FI bridge status instead of closing after 90s.
-                                if pos.buy_tx_hash and (now - pos.bridge_checked_at) >= 30:
-                                    bstatus = await check_bridge_status(
-                                        hc, pos.buy_tx_hash, pos.from_chain_id or cfg.funding_chain_id, pos.chain_id
-                                    )
-                                    pos.bridge_checked_at = now
-                                    if bstatus == "DONE" and (now - pos.opened_at) > 90:
-                                        positions.close(pos.id)
-                                        await send_alert(
-                                            f"ℹ️ *[PekoGap 포지션 종료]*\n*{pos.symbol}* 브릿지 완료 후 보유 잔액 0 확인",
-                                            cfg, client, hc,
-                                        )
-                                    elif bstatus == "FAILED" or (now - pos.opened_at) > cfg.bridge_timeout_sec:
-                                        if not pos.bridge_alerted:
-                                            pos.bridge_alerted = True
-                                            positions.save()
-                                            await send_alert(
-                                                f"⚠️ *[PekoGap 크로스체인 브릿지 이상]*\n*{pos.symbol}* ({EVM_CHAINS[pos.chain_id].name})\n상태: `{bstatus}` · TX: `{pos.buy_tx_hash}` (수동 확인 필요)",
-                                                cfg, client, hc,
-                                            )
-                                    else:
-                                        positions.save()
-                                continue
-
-                            # Same-chain position with 0 balance after grace period.
-                            if now - pos.opened_at > 90:
-                                positions.close(pos.id)
-                                await send_alert(
-                                    f"ℹ️ *[PekoGap 포지션 종료]*\n*{pos.symbol}* 보유 잔액 0 확인으로 추적 종료",
-                                    cfg, client, hc,
-                                )
-                            continue
-
-                        # Backfill remaining_atomic when a cross-chain bridge finally arrives.
-                        if pos.remaining_atomic <= 0 and bal > 0:
-                            pos.bought_atomic = bal
-                            pos.remaining_atomic = bal
-
-                        decision = decide_exit(pos, val_usd, cfg, now=now)
-                        pos.peak_pnl_pct = decision.peak_pnl_pct
-                        pos.last_pnl_pct = decision.pnl_pct
-                        pos.last_value_usd = val_usd
-                        pos.last_checked_at = now
-                        positions.save()
-
-                        if pos.manual_only or not cfg.auto_sell_enabled or decision.action != "sell":
-                            continue
-
-                        log.info("AUTO-SELL %s (%s): %s", pos.symbol, pos.token_ca, decision.reason)
-                        res = await sell_position(
-                            pos, decision.ratio, cfg, decision.reason,
-                            full_quote=sell_q if decision.ratio >= 0.999 else None,
-                            state=state,
-                            is_partial_tp=decision.is_partial_tp,
-                        )
-                        settlement = (
-                            record_sale(
-                                positions, pos, decision.ratio, res.received_usd, decision.reason,
-                                sold_atomic=res.sold_atomic, is_partial_tp=decision.is_partial_tp,
-                                gas_fee_usd=res.gas_fee_usd,
-                            )
-                            if res.executed else ""
-                        )
-                        icon = "💰" if res.executed else ("⏳" if res.pending else ("🧪" if res.dry_run else "⚠️"))
-                        chain_name = EVM_CHAINS[pos.chain_id].name
-                        msg = (
-                            f"{icon} *[PekoGap 자동 매도]*\n"
-                            f"*{pos.symbol}* (`{chain_name}`)\n"
-                            f"사유: {decision.reason}\n"
-                            f"결과: {res.status}"
-                            + (f"\n{res.explorer_url}" if res.explorer_url else "")
-                        )
-                        await send_alert(settlement or msg, cfg, client, hc)
-            except Exception as exc:
-                log.warning("Position monitor error: %s", exc)
+                except Exception as exc:
+                    log.warning("Pending reconciliation error: %s", sanitize_text(str(exc)))
+            for pos in positions.open_positions():
+                try:
+                    async with positions.position_lock(pos.id):
+                        message = await _poll_position(pos, cfg, positions, state, hc)
+                    if message:
+                        await send_alert(message, cfg, client, hc)
+                except Exception as exc:
+                    log.warning("Position monitor error for %s: %s", pos.id, sanitize_text(str(exc)))
             await asyncio.sleep(max(3, cfg.sell_poll_sec))
     finally:
         if own_http:
@@ -526,23 +592,34 @@ async def handle_saved_command(
         if not matched:
             await client.send_message("me", f"매칭되는 보유 포지션이 없습니다: `{target}`")
             return
-        for p in matched:
-            async with positions.sell_lock:
-                if p.closed:
+        for pos in matched:
+            if state is not None and state.has_pending_sell(pos.id):
+                await client.send_message("me", "이미 미확정 매도 트랜잭션이 진행 중입니다")
+                continue
+            async with positions.position_lock(pos.id):
+                if pos.closed:
                     continue
-                reason = f"텔레그램 수동 매도 ({int(ratio * 100)}%)"
-                res = await sell_position(p, ratio, cfg, reason, state=state, is_partial_tp=False)
-                settlement = (
-                    record_sale(
-                        positions, p, ratio, res.received_usd, reason,
-                        sold_atomic=res.sold_atomic, is_partial_tp=False, gas_fee_usd=res.gas_fee_usd,
+                if state is not None and state.has_pending_sell(pos.id):
+                    message = "이미 미확정 매도 트랜잭션이 진행 중입니다"
+                elif pos.cross_chain and pos.bought_atomic <= 0:
+                    message = f"{pos.symbol} 브릿지 수령량 확인 대기 중입니다"
+                else:
+                    reason = f"텔레그램 수동 매도 ({int(ratio * 100)}%)"
+                    res = await sell_position(
+                        pos, ratio, cfg, reason, state=state,
+                        other_allocated_atomic=positions.allocated_atomic_for_token(
+                            pos.chain_id, pos.token_ca, exclude_pos_id=pos.id,
+                        ),
                     )
-                    if res.executed else ""
-                )
-            await client.send_message(
-                "me",
-                settlement or f"⚡ **수동 매도 · {p.symbol}**: {res.status}" + (f"\n{res.explorer_url}" if res.explorer_url else ""),
-            )
+                    message = f"⚡ **수동 매도 · {pos.symbol}**: {res.status}"
+                    if res.explorer_url:
+                        message += f"\n{res.explorer_url}"
+                    if res.executed and not res.already_settled:
+                        message = record_sale(
+                            positions, pos, ratio, res.received_usd, reason,
+                            sold_atomic=res.sold_atomic, gas_fee_usd=res.gas_fee_usd,
+                        ) or message
+            await client.send_message("me", message)
 
 
 async def run(replay: int = 0) -> None:
@@ -566,6 +643,14 @@ async def run(replay: int = 0) -> None:
         raise RuntimeError("Telethon 세션이 인증되지 않았습니다. 먼저 텔레그램 로그인을 완료해 주세요.")
 
     async with httpx.AsyncClient() as http_client:
+        if state.load_error or positions.load_error:
+            stores = ", ".join(str(path) for path, failed in (
+                (cfg.state_file, state.load_error), (cfg.positions_file, positions.load_error),
+            ) if failed)
+            await send_alert(f"🚨 *[PekoGap 긴급]* 저장 파일 로드 오류\n`{stores}`\n원본과 백업을 확인해 주세요.",
+                             cfg, client, http_client)
+            if positions.writes_blocked:
+                raise RuntimeError("포지션 파일을 안전하게 저장할 수 없어 실행을 중단합니다.")
         ca_cache = VerifiedCaCache(cfg.allowed_chains)
         cache = CexPriceCache(client=http_client)
         # Warm both caches in parallel before accepting alerts.

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -11,6 +12,17 @@ LIFI_DIAMOND = "0x1231deb6f5749ef6ce6943a275a1d3e7486f4eae"
 INGCHAT_ID = -1001996837963
 PACHEPOT_BOT_ID = 6589745182
 FLASHBOTS_FAST_RPC = "https://rpc.flashbots.net/fast"
+
+DEFAULT_MAX_BRIDGE_NATIVE_WEI_BY_CHAIN = {
+    1: 15 * 10**15, 56: 5 * 10**16, 8453: 15 * 10**15, 42161: 15 * 10**15,
+    10: 15 * 10**15, 137: 100 * 10**18, 43114: 10**18, 59144: 15 * 10**15,
+}
+
+
+def sanitize_text(text: str) -> str:
+    text = re.sub(r"bot\d+:[A-Za-z0-9_-]+", "bot<REDACTED>", text)
+    text = re.sub(r"(/v[23]/)[A-Za-z0-9_-]{8,}", r"\1<REDACTED>", text)
+    return re.sub(r"""([?&](?:api_?key|key|token)=)[^&\s'"]+""", r"\1<REDACTED>", text, flags=re.I)
 
 
 DEFAULT_WS_URLS = {
@@ -202,6 +214,12 @@ class BotConfig:
     manual_poll_sec: int = 60
     max_bridge_native_wei: int = 5 * 10**16  # 0.05 native gas token cap for bridge tx.value
     approve_multiplier: float = 1.0  # >1.0 pre-approves bounded allowance up to max_daily_usdc
+    _bridge_cap_explicit: bool = False
+
+    def bridge_native_cap_wei(self, chain_id: int) -> int:
+        if self._bridge_cap_explicit or self.max_bridge_native_wei != 5 * 10**16:
+            return self.max_bridge_native_wei
+        return DEFAULT_MAX_BRIDGE_NATIVE_WEI_BY_CHAIN.get(chain_id, self.max_bridge_native_wei)
 
     def read_rpc(self, chain_id: int) -> str:
         return self.rpc_overrides.get(chain_id) or EVM_CHAINS[chain_id].rpc
@@ -221,6 +239,7 @@ class BotConfig:
         )
         allow = {x.strip().lower() for x in os.getenv("AUTO_SWAP_ALLOWLIST", "").split(",") if x.strip()}
         block = {x.strip().lower() for x in os.getenv("AUTO_SWAP_BLOCKLIST", "").split(",") if x.strip()}
+        bridge_cap = os.getenv("AUTO_SWAP_MAX_BRIDGE_NATIVE_WEI")
         def rpc_settings(prefix: str) -> dict[int, str]:
             return {cid: url for cid in EVM_CHAINS if (url := os.getenv(f"{prefix}_{cid}", "").strip())}
 
@@ -276,5 +295,7 @@ class BotConfig:
             min_ws_quote_usd=float(os.getenv("AUTO_SWAP_MIN_WS_QUOTE_USD", "2000")),
             bridge_timeout_sec=int(os.getenv("AUTO_SWAP_BRIDGE_TIMEOUT_SEC", "1200")),
             manual_poll_sec=int(os.getenv("AUTO_SELL_MANUAL_POLL_SEC", "60")),
+            max_bridge_native_wei=int(bridge_cap) if bridge_cap is not None else 5 * 10**16,
+            _bridge_cap_explicit=bridge_cap is not None,
             approve_multiplier=max(1.0, float(os.getenv("AUTO_SWAP_APPROVE_MULTIPLIER", "1"))),
         )

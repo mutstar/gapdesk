@@ -3,20 +3,20 @@ import json
 import tempfile
 import time
 import unittest
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
-from eth_abi import decode
+from eth_abi import decode, encode
 from web3 import Web3
 from web3.exceptions import TimeExhausted
 
-from scripts.auto_swap import bot, direct_router, executor
+from scripts.auto_swap import bot, direct_router, executor, guardrails, ws_watcher
 from scripts.auto_swap.ca_cache import VerifiedCaCache
-from scripts.auto_swap.cex_cache import CexPriceCache
-from scripts.auto_swap.config import BotConfig, LIFI_DIAMOND, V2_FACTORIES, V3_FACTORIES
+from scripts.auto_swap.cex_cache import CexPriceCache, select_reference_bid
+from scripts.auto_swap.config import BotConfig, LIFI_DIAMOND, V2_FACTORIES, sanitize_text
 from scripts.auto_swap.guardrails import (
     GuardrailResult,
     RiskState,
@@ -33,6 +33,8 @@ from scripts.auto_swap.ws_watcher import (
     SwapWatcher,
     V2_SYNC_TOPIC,
     V3_SWAP_TOPIC,
+    V4_MANAGERS,
+    V4_SWAP_TOPIC,
     decode_v2_sync_ratio,
     decode_v3_sqrt_ratio,
     resolve_target,
@@ -153,18 +155,32 @@ class AutoSwapTests(unittest.TestCase):
             supply.assert_awaited_once()
 
     def test_parser_extracts_markdown_and_plain_raw_text_and_scientific_notation(self):
-        for sample in (REAL_ACE_MSG, PLAIN_RAW_ACE_MSG):
+        indented = REAL_ACE_MSG.replace("**ACE |", "  **ACE |")
+        for sample in (REAL_ACE_MSG, PLAIN_RAW_ACE_MSG, indented):
             with self.subTest(sample=sample[:20]):
                 alerts = parse_ingchat_spike_message(sample)
                 self.assertEqual(len(alerts), 1)
                 a = alerts[0]
                 self.assertEqual(a.symbol, "ACE")
+                self.assertEqual(a.change_pct, -84.69)
                 self.assertEqual(a.chain_id, 56)
                 self.assertEqual(a.window, "1min")
                 self.assertAlmostEqual(a.reported_price, 0.000011)
                 self.assertEqual(a.token_ca, "0xc27a719105a987b4c34116223cae8bd8f4b5def4")
         self.assertEqual(parse_ingchat_spike_message(SOLANA_MSG), [])
         self.assertEqual(parse_ingchat_spike_message(CEX_MSG), [])
+
+    def test_sanitize_text_redacts_credentials_in_request_urls(self):
+        for url, redacted in [
+            ("https://api.telegram.org/bot123456:test_token-123/sendMessage",
+             "https://api.telegram.org/bot<REDACTED>/sendMessage"),
+            ("https://eth-mainnet.g.alchemy.com/v2/test_alchemy-key",
+             "https://eth-mainnet.g.alchemy.com/v2/<REDACTED>"),
+            ("https://example.test/rpc?apikey=test-secret&chain=1",
+             "https://example.test/rpc?apikey=<REDACTED>&chain=1"),
+        ]:
+            with self.subTest(url=url):
+                self.assertEqual(sanitize_text(url), redacted)
 
     def test_parser_deduplicates_multiblock_preferring_1min(self):
         alerts = parse_ingchat_spike_message(MULTI_BLOCK_MSG)
@@ -337,9 +353,11 @@ class PreflightTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("미준비", blocked.reason)
 
         # Partial refresh keeps healthy sources intact & filters Gate delisted tokens.
-        cache = VerifiedCaCache(chain_ids=(56,))
-        cache._by_source["LIFI"] = {(56, "0x" + "11" * 20): {"TOK1"}}
-        cache._rebuild_index()
+        cache = VerifiedCaCache(chain_ids=(56,), source_ttl_sec=10)
+        lifi_token = (56, "0x" + "11" * 20)
+        gate_token = (56, "0x" + "22" * 20)
+        cache._by_source["LIFI"] = {lifi_token: {"TOK1"}}
+        cache._source_updated["LIFI"] = 100.0
 
         def partial_transport(req: httpx.Request):
             if "api.gateio.ws" in str(req.url):
@@ -349,13 +367,20 @@ class PreflightTests(unittest.IsolatedAsyncioTestCase):
                 ])
             return httpx.Response(503)
 
-        async with httpx.AsyncClient(transport=httpx.MockTransport(partial_transport)) as client:
-            await cache.refresh_once(client)
-        self.assertTrue(cache.is_verified(56, "0x" + "11" * 20))
-        self.assertTrue(cache.is_verified(56, "0x" + "22" * 20))
-        self.assertFalse(cache.is_verified(56, "0x" + "33" * 20))
-        self.assertTrue(cache.matches_symbol(56, "0x" + "22" * 20, "OKTOK"))
-        self.assertFalse(cache.matches_symbol(56, "0x" + "22" * 20, "BTC"))
+        with patch("scripts.auto_swap.ca_cache.time") as clock:
+            clock.monotonic.return_value = 105.0
+            async with httpx.AsyncClient(transport=httpx.MockTransport(partial_transport)) as client:
+                await cache.refresh_once(client)
+            self.assertTrue(cache.is_verified(*lifi_token))
+            self.assertTrue(cache.is_verified(*gate_token))
+            clock.monotonic.return_value = 111.0
+            self.assertFalse(cache.is_verified(*lifi_token))
+            self.assertTrue(cache.is_verified(*gate_token))
+            self.assertTrue(cache.is_ready())
+            self.assertEqual(cache.preferred_venues(*gate_token), {"Gate": "OKTOK"})
+            self.assertFalse(cache.is_verified(56, "0x" + "33" * 20))
+            self.assertTrue(cache.matches_symbol(*gate_token, "OKTOK"))
+            self.assertFalse(cache.matches_symbol(*gate_token, "BTC"))
 
     async def test_liquidity_uses_largest_same_chain_pool_and_fails_closed(self):
         pairs = [
@@ -405,6 +430,51 @@ class PreflightTests(unittest.IsolatedAsyncioTestCase):
         cache.updated_at = time.time() - 20.0
         self.assertFalse(cache.is_fresh(15.0))
         self.assertIsNone(cache.get_best_bid("COLLIDE", max_age_sec=15.0))
+
+    def test_two_venue_outlier_and_strict_preferred_bid(self):
+        bids = {"Gate": 1.0, "MEXC": 100.0}
+        self.assertEqual(select_reference_bid(bids), ("Gate", 1.0))
+        self.assertIsNone(select_reference_bid(bids, preferred_venues={"KuCoin"}, strict_preferred=True))
+
+    async def test_cex_refresh_does_not_extend_failed_venues_ttl(self):
+        def tickers(req):
+            if req.url.host == "api.gateio.ws" and clock.monotonic() == 100:
+                return httpx.Response(200, json=[{"currency_pair": "ACE_USDT", "highest_bid": "1.5"}])
+            if req.url.host == "api.mexc.com":
+                return httpx.Response(200, json=[{"symbol": "ACEUSDT", "bidPrice": "1.0"}])
+            return httpx.Response(503)
+
+        with patch("scripts.auto_swap.cex_cache.time") as clock:
+            async with httpx.AsyncClient(transport=httpx.MockTransport(tickers)) as client:
+                cache = CexPriceCache(client=client)
+                clock.monotonic.return_value = clock.time.return_value = 100
+                await cache.refresh_once()
+                self.assertEqual(cache.get_best_bid("ACE"), ("Gate", 1.5))
+                clock.monotonic.return_value = clock.time.return_value = 116
+                await cache.refresh_once()
+                self.assertTrue(cache.is_fresh(15))
+                self.assertEqual(cache.get_best_bid("ACE", max_age_sec=15), ("MEXC", 1.0))
+
+    async def test_live_cex_comparison_fails_closed_when_token_decimals_are_unknown(self):
+        alert = parse_ingchat_spike_message(REAL_ACE_MSG)[0]
+        buy = fake_quote(str(100 * 10**18))
+        buy["action"] = {"toToken": {"address": alert.token_ca}}
+        quote = AsyncMock(return_value=buy)
+        client = AsyncMock()
+        cfg = BotConfig(1, "x", require_verified_ca=False)
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(guardrails._DECIMALS_CACHE, clear=True), \
+             patch.object(guardrails, "_rpc_call", side_effect=TimeoutError("decimals unavailable")) as rpc:
+            result = await evaluate_alert(
+                alert, cfg, RiskState(Path(tmp) / "state.json"), http_client=client, quote_fn=quote,
+                supply_fn=AsyncMock(return_value=None), liquidity_fn=AsyncMock(return_value=(None, 50_000)),
+                cex_fn=None,
+            )
+        rpc.assert_awaited_once_with(client, cfg.read_rpc(56), "eth_call",
+                                     [{"to": alert.token_ca, "data": "0x313ce567"}, "latest"])
+        self.assertFalse(result.ok)
+        self.assertIn("decimals", result.reason)
+        client.get.assert_not_awaited()
+        quote.assert_awaited_once()
 
     async def test_supply_inflation_fails_closed_on_pruned_rpc(self):
         async def fake_rpc(_client, _rpc, method, params):
@@ -464,6 +534,7 @@ class PreflightTests(unittest.IsolatedAsyncioTestCase):
         valid = {
             "action": {
                 "fromChainId": 56, "toChainId": 56,
+                "fromAmount": "123",
                 "fromToken": {"address": "0x" + "11" * 20},
                 "toToken": {"address": "0x" + "22" * 20},
                 "toAddress": "0x" + "aa" * 20,
@@ -471,18 +542,21 @@ class PreflightTests(unittest.IsolatedAsyncioTestCase):
             "estimate": {"toAmountMin": "100", "approvalAddress": LIFI_DIAMOND, "gasCosts": []},
             "transactionRequest": {"to": LIFI_DIAMOND, "chainId": 56, "data": "0x1234", "value": "0x0"},
         }
-        # Valid params pass
-        validate_lifi_quote(
-            valid, from_chain_id=56, to_chain_id=56,
+        expected = dict(
+            from_chain_id=56, to_chain_id=56, expected_from_amount="123",
             from_token="0x" + "11" * 20, to_token="0x" + "22" * 20, wallet_address="0x" + "aa" * 20,
         )
-        # Wrong recipient rejected
+        validate_lifi_quote(valid, **expected)
+        without_action = valid.copy()
+        del without_action["action"]
+        with self.assertRaisesRegex(RuntimeError, "action"):
+            validate_lifi_quote(without_action, **expected)
+        wrong_amount = {**valid, "action": {**valid["action"], "fromAmount": "124"}}
+        with self.assertRaisesRegex(RuntimeError, "fromAmount"):
+            validate_lifi_quote(wrong_amount, **expected)
         bad_to = {**valid, "action": {**valid["action"], "toAddress": "0x" + "ff" * 20}}
         with self.assertRaises(RuntimeError):
-            validate_lifi_quote(
-                bad_to, from_chain_id=56, to_chain_id=56,
-                from_token="0x" + "11" * 20, to_token="0x" + "22" * 20, wallet_address="0x" + "aa" * 20,
-            )
+            validate_lifi_quote(bad_to, **expected)
         # Missing gasCosts fails closed by default
         with self.assertRaises(ValueError):
             estimate_gas_usd(valid)
@@ -520,6 +594,13 @@ class DirectRouterTests(unittest.TestCase):
             return c
 
         w3.eth.contract.side_effect = contract_factory
+
+        def eth_call(tx):
+            if tx["to"].lower() == self.wrap_pool and tx["data"] == "0x1a686502":
+                return encode(["uint128"], [500_000])
+            raise AssertionError(f"Unexpected eth_call: {tx}")
+
+        w3.eth.call.side_effect = eth_call
         return w3
 
     def build(self, chain, dex, proto, pay, quote, min_out=999, canonical_pool=None):
@@ -549,7 +630,8 @@ class DirectRouterTests(unittest.TestCase):
                               bytes.fromhex(tx["data"][10:]))
                 self.assertEqual(args, (123, 777, path, self.recipient, 1120))
 
-    def test_eth_v3_single_and_multihop_enforce_min_out(self):
+    @patch("scripts.auto_swap.direct_router.time.time", return_value=1000)
+    def test_eth_v3_single_and_multihop_enforce_min_out(self, _clock):
         pay = "0xdac17f958d2ee523a2206206994597c13d831ec7"
         wrapped = direct_router.WRAPPED_NATIVE[1]
         packed = bytes.fromhex(pay[2:] + "0001f4" + wrapped[2:] + "000bb8" + self.target[2:])
@@ -561,8 +643,53 @@ class DirectRouterTests(unittest.TestCase):
             with self.subTest(quote=quote):
                 tx = self.build(1, "uniswap", "v3", pay, quote, min_out=888)
                 self.assertEqual(tx["to"], direct_router.DIRECT_ROUTERS[1, "v3"])
-                self.assertEqual(tx["data"][:10], selector)
-                self.assertEqual(decode([abi], bytes.fromhex(tx["data"][10:])), (expected,))
+                self.assertEqual(tx["data"][:10], "0x5ae401dc")
+                deadline, calls = decode(["uint256", "bytes[]"], bytes.fromhex(tx["data"][10:]))
+                self.assertEqual(deadline, 1120)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0][:4], bytes.fromhex(selector[2:]))
+                self.assertEqual(decode([abi], calls[0][4:]), (expected,))
+
+    def test_verified_pool_meta_skips_metadata_rpcs_and_enforces_quoted_min_out(self):
+        pay = "0xdac17f958d2ee523a2206206994597c13d831ec7"
+        w3 = Mock()
+        w3.eth.call.return_value = encode(["uint256"], [2000])
+        with patch.dict(direct_router._pool_tokens, clear=True), \
+             patch.dict(direct_router._pool_fees, clear=True), \
+             patch.dict(direct_router._verified_pools, clear=True):
+            tx = direct_router.build_direct_buy_tx(
+                w3, 1, "dex:uniswap:v3:eth", self.pool, pay, self.target, 123, self.recipient,
+                min_amount_out=888, pool_meta=(pay, self.target, 3000), max_slippage=0.02,
+            )
+        w3.eth.contract.assert_not_called()
+        w3.eth.call.assert_called_once()
+        quote_call = w3.eth.call.call_args.args[0]
+        self.assertEqual(quote_call["to"].lower(), direct_router._QUOTER_V2[1].lower())
+        self.assertEqual(quote_call["data"][:10], "0xc6a5026a")  # quoteExactInputSingle
+        self.assertEqual(tx["minAmountOut"], "1960")
+        _, calls = decode(["uint256", "bytes[]"], bytes.fromhex(tx["data"][10:]))
+        args, = decode(["(address,address,uint24,address,uint256,uint256,uint160)"], calls[0][4:])
+        self.assertEqual(args[5], 1960)
+
+    def test_wrap_fee_retries_rpc_failure_and_picks_liquid_pool(self):
+        pay = "0xdac17f958d2ee523a2206206994597c13d831ec7"
+        wrapped = direct_router.WRAPPED_NATIVE[1]
+        empty_pool = "0x" + "55" * 20
+        shallow_pool = "0x" + "66" * 20
+        pools = {500: empty_pool, 3000: shallow_pool, 100: self.wrap_pool}
+        liquidities = {empty_pool: 0, shallow_pool: 1000, self.wrap_pool: 500_000}
+        w3 = Mock()
+        get_pool = w3.eth.contract.return_value.functions.getPool
+
+        def lookup(a, b, fee):
+            return Mock(call=Mock(return_value=pools.get(fee, "0x" + "00" * 20)))
+
+        get_pool.side_effect = lookup
+        with patch.dict(direct_router._wrap_fee_cache, clear=True):
+            w3.eth.call.side_effect = TimeoutError("liquidity RPC timeout")
+            self.assertIsNone(direct_router._find_v3_wrap_fee(w3, 1, pay, wrapped))
+            w3.eth.call.side_effect = lambda tx: encode(["uint128"], [liquidities[tx["to"].lower()]])
+            self.assertEqual(direct_router._find_v3_wrap_fee(w3, 1, pay, wrapped), 100)
 
     def test_rejects_missing_min_out_wrong_dex_and_unverified_pool(self):
         pay = "0x55d398326f99059ff775485246999027b3197955"
@@ -570,6 +697,263 @@ class DirectRouterTests(unittest.TestCase):
         self.assertIsNone(self.build(56, "uniswap", "v3", pay, pay, min_out=500))
         self.assertIsNone(self.build(56, "pancakeswap", "v2", pay, pay, min_out=500, canonical_pool="0x" + "99" * 20))
         self.assertIsNone(self.build(56, "uniswap", "v4", self.recipient, self.recipient, min_out=500))
+
+
+class WatcherRegressionTests(unittest.IsolatedAsyncioTestCase):
+    pool = "0x" + "11" * 20
+    pool_id = "0x" + "22" * 32
+    token = "0x" + "33" * 20
+    usdt = "0x55d398326f99059ff775485246999027b3197955"
+
+    def setUp(self):
+        self.alert = AsyncMock()
+        self.watcher = SwapWatcher(BotConfig(1, "x", min_ws_quote_usd=2000), None, self.alert)
+        cache = patch.dict(guardrails._HEAD_BLOCK_CACHE, clear=True)
+        cache.start()
+        self.addCleanup(cache.stop)
+
+    def sync(self, block, quote_reserve):
+        data = encode(["uint112", "uint112"], [1000 * 10**18, quote_reserve * 10**18])
+        return {"address": self.pool, "topics": [V2_SYNC_TOPIC], "blockNumber": hex(block), "data": "0x" + data.hex()}
+
+    def swap(self, topic, block, sqrt_price, quote_volume, liquidity):
+        address, topics = self.pool, [topic]
+        types = ["int256", "int256", "uint160", "uint128", "int24"]
+        words = [10**18, -quote_volume * 10**18, sqrt_price * 2**96, liquidity, 0]
+        if topic == V4_SWAP_TOPIC:
+            address, topics = V4_MANAGERS[56][0], [topic, self.pool_id]
+            types.append("uint24")
+            words.append(3000)
+        return {"address": address, "topics": topics, "blockNumber": hex(block), "data": "0x" + encode(types, words).hex()}
+
+    def resolved_target(self, proto):
+        return self.token, "ACE", 0, proto, self.usdt, 0
+
+    async def test_uptick_then_drop_in_same_block_emits_without_resolving_small_swap(self):
+        with patch.object(ws_watcher, "resolve_target", return_value=self.resolved_target("pancakeswap:v2")) as resolve:
+            await self.watcher.process(56, self.sync(100, 100_000), now=10)
+            await self.watcher.process(56, self.sync(101, 101_000), now=11, dispatch_async=True)
+            await asyncio.gather(*self.watcher._tasks)
+            resolve.assert_not_called()
+            await self.watcher.process(56, self.sync(101, 10_000), now=11.1)
+        self.alert.assert_awaited_once()
+        self.assertAlmostEqual(self.alert.await_args.args[0].change_pct, -90.0)
+
+    async def test_same_block_recovery_cancels_debounced_dispatch(self):
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def wait_for_recovery(_delay):
+            started.set()
+            await release.wait()
+
+        with patch.object(ws_watcher, "resolve_target", return_value=self.resolved_target("pancakeswap:v2")), \
+             patch("scripts.auto_swap.ws_watcher.asyncio.sleep", side_effect=wait_for_recovery) as delay:
+            await self.watcher.process(56, self.sync(100, 100_000), now=10, dispatch_async=True)
+            await self.watcher.process(56, self.sync(101, 100_000), now=11, dispatch_async=True)
+            await self.watcher.process(56, self.sync(101, 10_000), now=11.01, dispatch_async=True)
+            await asyncio.wait_for(started.wait(), timeout=0.5)
+            state = self.watcher.pools[56, self.pool]
+            pending = state.pending_alert
+            self.assertIsNotNone(pending)
+            delay.assert_awaited_once_with(0.15)
+            await self.watcher.process(56, self.sync(101, 100_000), now=11.02, dispatch_async=True)
+            release.set()
+            await asyncio.gather(pending, return_exceptions=True)
+        self.assertTrue(pending.cancelled())
+        self.assertFalse(state.triggered)
+        self.alert.assert_not_awaited()
+
+    async def test_v2_drain_uses_pre_dump_quote_reserve(self):
+        with patch.object(ws_watcher, "resolve_target", return_value=self.resolved_target("pancakeswap:v2")):
+            await self.watcher.process(56, self.sync(100, 100_000), now=10)
+            await self.watcher.process(56, self.sync(101, 1000), now=11)
+        self.alert.assert_awaited_once()
+        self.assertAlmostEqual(self.alert.await_args.args[0].change_pct, -99.0)
+
+    async def test_v4_dust_does_not_latch_before_large_dump(self):
+        with patch.object(ws_watcher, "resolve_target", return_value=self.resolved_target("uniswap:v4")):
+            await self.watcher.process(56, self.swap(V4_SWAP_TOPIC, 100, 10, 10, 500), now=10)
+            await self.watcher.process(56, self.swap(V4_SWAP_TOPIC, 101, 2, 10, 500), now=11)
+            self.alert.assert_not_awaited()
+            self.assertFalse(self.watcher.pools[56, self.pool_id].triggered)
+            await self.watcher.process(56, self.swap(V4_SWAP_TOPIC, 102, 1, 25_000, 500), now=12)
+        self.alert.assert_awaited_once()
+
+    async def test_zero_liquidity_drain_with_large_quote_volume_emits(self):
+        for topic, proto in [(V3_SWAP_TOPIC, "uniswap:v3"), (V4_SWAP_TOPIC, "uniswap:v4")]:
+            with self.subTest(proto=proto), patch.object(ws_watcher, "resolve_target", return_value=self.resolved_target(proto)):
+                self.alert.reset_mock()
+                await self.watcher.process(56, self.swap(topic, 100, 10, 10, 500), now=10)
+                await self.watcher.process(56, self.swap(topic, 101, 1, 25_000, 0), now=11)
+                self.alert.assert_awaited_once()
+                self.assertAlmostEqual(self.alert.await_args.args[0].change_pct, -99.0)
+
+    async def test_transient_factory_failure_backs_off_then_retries(self):
+        factory = V2_FACTORIES[56]["pancakeswap"]
+        factory_reads = 0
+
+        async def pool_call(session, cfg, cid, address, data):
+            nonlocal factory_reads
+            if data == "0xc45a0155":
+                factory_reads += 1
+                if factory_reads == 1:
+                    raise ws_watcher._TransientRpcError("factory timeout")
+                return encode(["address"], [factory])
+            if data.startswith("0xe6a43905") and address == factory.lower():
+                return encode(["address"], [self.pool])
+            if data == "0x95d89b41":
+                return encode(["bytes32"], [b"ACE"])
+            token = {"0x0dfe1681": self.token, "0xd21220a7": self.usdt}[data]
+            return encode(["address"], [token])
+
+        with patch.object(ws_watcher, "_pool_call", side_effect=pool_call) as rpc:
+            await self.watcher.process(56, self.sync(100, 100_000), now=10)
+            await self.watcher.process(56, self.sync(101, 10_000), now=11)
+            state = self.watcher.pools[56, self.pool]
+            retry_at = state.next_resolve_at
+            self.assertFalse(state.resolved)
+            self.assertGreater(retry_at, 11)
+            self.alert.assert_not_awaited()
+            rpc.reset_mock()
+            await self.watcher.process(56, self.sync(102, 10_000), now=(11 + retry_at) / 2)
+            rpc.assert_not_called()
+            await self.watcher.process(56, self.sync(103, 10_000), now=retry_at)
+        self.assertEqual(factory_reads, 2)
+        self.assertTrue(state.resolved)
+        self.alert.assert_awaited_once()
+
+
+class LedgerRecoveryTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.cfg = BotConfig(
+            1, "x", dry_run=False, private_key="mock", state_file=Path(tmp.name) / "state.json",
+            positions_file=Path(tmp.name) / "positions.json",
+        )
+        self.state = RiskState(self.cfg.state_file)
+        self.store = PositionStore(self.cfg.positions_file)
+        self.tx_hash = "0x" + "bc" * 32
+        self.pos = Position(
+            id="first", symbol="ACE", chain_id=1, token_ca="0x" + "11" * 20,
+            pay_token="0x" + "22" * 20, pay_decimals=6, cost_usd=50, remaining_cost_usd=50,
+            opened_at=1000, bought_atomic=1000, remaining_atomic=1000, buy_tx_hash=self.tx_hash,
+        )
+
+    async def test_inflight_buy_skipped_and_settlement_and_position_are_idempotent(self):
+        pos = self.pos
+        self.state.register_pending_tx(self.tx_hash, pos.chain_id, pos.token_ca, 50)
+        self.state.mark_inflight(self.tx_hash)
+        with patch.object(bot, "check_pending_tx") as check:
+            await bot.reconcile_pending_txs(self.cfg, self.state, self.store, AsyncMock())
+        check.assert_not_awaited()
+        self.assertTrue(self.state.has_pending_buy(pos.chain_id, pos.token_ca))
+        self.state.unmark_inflight(self.tx_hash)
+        self.assertIsNotNone(self.state.settle_pending_tx(self.tx_hash, True))
+        self.assertIsNone(self.state.settle_pending_tx(self.tx_hash, True))
+        self.assertTrue(bot._finalize_buy_position(self.store, pos))
+        self.assertFalse(bot._finalize_buy_position(self.store, replace(pos, id="duplicate")))
+        self.assertEqual(self.state.data["trades"], 1)
+        self.assertEqual(self.state.data["spent_usdc"], 50)
+        self.assertEqual(self.store.open_positions(), [pos])
+
+    async def test_pending_sell_blocks_stop_loss_and_manual_sell(self):
+        pos = self.pos
+        self.store.add(pos)
+        self.state.register_pending_tx("0x" + "dd" * 32, 1, pos.token_ca, 0, side="sell", meta={"pos_id": pos.id})
+        tg = AsyncMock()
+        with patch.object(bot, "quote_position_value", return_value=(1000, 1, None)) as quote, \
+             patch.object(bot, "sell_position") as sell:
+            await bot._poll_position(pos, self.cfg, self.store, self.state, None)
+            await bot.handle_saved_command("/sell ACE 100", self.cfg, self.store, tg, self.state)
+        quote.assert_not_awaited()
+        sell.assert_not_awaited()
+        self.assertIn("미확정 매도", tg.send_message.await_args.args[1])
+
+    async def test_bridge_receipt_backfills_only_this_positions_allocation(self):
+        bridge = replace(self.pos, cross_chain=True, from_chain_id=56, manual_only=True,
+                         bought_atomic=0, remaining_atomic=0)
+        other = replace(self.pos, id="other", bought_atomic=4200, remaining_atomic=4200)
+        self.store.add(bridge)
+        self.store.add(other)
+        self.assertEqual(executor._effective_position_balance(5000, bridge), 0)
+        allocated = self.store.allocated_atomic_for_token(1, bridge.token_ca, exclude_pos_id=bridge.id)
+        self.assertEqual(allocated, 4200)
+        with patch.object(bot, "check_bridge_status_detail", return_value={"status": "DONE", "received_amount": 900}) as status, \
+             patch.object(bot, "quote_position_value", return_value=(800, 50, None)) as quote:
+            await bot._poll_position(bridge, self.cfg, self.store, self.state, None)
+        status.assert_awaited_once_with(None, self.tx_hash, 56, 1)
+        quote.assert_awaited_once_with(bridge, self.cfg, other_allocated_atomic=4200)
+        saved = PositionStore(self.cfg.positions_file).positions[bridge.id]
+        self.assertEqual((saved.bridge_status, saved.bought_atomic, saved.remaining_atomic), ("DONE", 900, 900))
+        self.assertEqual(executor._effective_position_balance(5000, saved, other_allocated_atomic=allocated), 800)
+
+    def test_flashbots_drop_releases_nonce_and_restart_respects_persisted_pending(self):
+        wallet = "0x" + "aa" * 20
+        coordinator = executor._TX_COORDINATOR
+        self.addCleanup(coordinator.reset)
+        w3 = Mock()
+        w3.eth.get_transaction_receipt.return_value = None
+        w3.eth.get_transaction_count.return_value = 7
+        for n, relay_status in enumerate(("FAILED", "CANCELLED"), 1):
+            with self.subTest(status=relay_status):
+                tx_hash = "0x" + f"{n:064x}"
+                meta = {"nonce": 7, "wallet": wallet, "tx_rpc": "https://rpc.flashbots.net/fast"}
+                self.state.register_pending_tx(tx_hash, 1, self.pos.token_ca, 50, meta=meta)
+                coordinator.reset()
+                state = RiskState(self.cfg.state_file)
+                pending = state.pending_nonces(wallet, 1)
+                self.assertEqual(coordinator.next_nonce(w3, wallet, 1, pending_nonces=pending), 8)
+                coordinator.advance_nonce(wallet, 1, 7)
+                rec, = state.pending_txs()
+                response = Mock()
+                response.json.return_value = {"status": relay_status}
+                with patch.object(executor, "_web3", return_value=w3), \
+                     patch.object(executor.httpx, "get", return_value=response) as protect:
+                    result = executor._check_pending_tx_sync(rec, self.cfg, defer_nonce_reset=True)
+                    self.assertEqual(result, {"state": "dropped", "reason": relay_status})
+                    self.assertEqual(coordinator.next_nonce(w3, wallet, 1), 8)
+                    self.assertTrue(bot._settle_dropped_tx(rec, self.cfg, state))
+                    w3.eth.get_transaction_count.assert_called_with(wallet, "latest")
+                protect.assert_called_once_with(f"https://protect.flashbots.net/tx/{tx_hash}", timeout=5.0)
+                self.assertEqual(state.pending_txs(), [])
+                self.assertEqual(coordinator.next_nonce(w3, wallet, 1), 7)
+                self.state = state
+
+    async def test_old_pending_buy_keeps_budget_reserved_during_rpc_outage(self):
+        cfg = replace(self.cfg, max_daily_usdc=50)
+        self.state.register_pending_tx(self.tx_hash, 1, self.pos.token_ca, 50, now=time.time() - 1801)
+        with patch.dict(bot._PENDING_WARNED_AT, clear=True), \
+             patch.object(bot, "check_pending_tx", return_value={"state": "rpc_error"}) as check, \
+             patch.object(bot, "send_alert") as warning:
+            await bot.reconcile_pending_txs(cfg, self.state, self.store, AsyncMock())
+        check.assert_awaited_once()
+        warning.assert_awaited_once()
+        restored = RiskState(cfg.state_file)
+        self.assertTrue(restored.has_pending_buy(1, self.pos.token_ca))
+        self.assertIn("한도", restored.check_limits(1, "0x" + "33" * 20, cfg))
+        self.assertEqual(restored.data["trades"], 0)
+
+    def test_corrupt_position_row_backed_up_and_valid_position_kept(self):
+        good = asdict(self.pos)
+        rows = {self.pos.id: good, "bad": {**good, "id": "bad", "remaining_atomic": "invalid"}}
+        path = self.cfg.positions_file
+        original = json.dumps(rows).encode()
+        path.write_bytes(original)
+        restored = PositionStore(path)
+        self.assertTrue(restored.load_error)
+        self.assertEqual(restored.open_positions(), [self.pos])
+        backup, = path.parent.glob(f"{path.name}.corrupt.*")
+        self.assertEqual(backup.read_bytes(), original)
+
+    def test_partial_sale_exhausting_remaining_amount_closes_position(self):
+        pos = self.pos
+        self.store.add(pos)
+        self.store.record_partial_sale(pos.id, 0.5, sold_atomic=pos.remaining_atomic)
+        restored = PositionStore(self.cfg.positions_file)
+        self.assertEqual(restored.positions[pos.id].remaining_atomic, 0)
+        self.assertTrue(restored.positions[pos.id].closed)
+        self.assertEqual(restored.open_positions(), [])
 
 
 class ExecutionAndRecoveryTests(unittest.IsolatedAsyncioTestCase):
@@ -660,6 +1044,7 @@ class ExecutionAndRecoveryTests(unittest.IsolatedAsyncioTestCase):
 
             with patch("scripts.auto_swap.executor._web3", return_value=w3), \
                  patch("scripts.auto_swap.executor.Account.from_key", return_value=acct), \
+                 patch.object(bot, "_schedule_refuel"), \
                  patch("scripts.auto_swap.bot.evaluate_alert", AsyncMock(return_value=guard_ok)):
                 await bot.evaluate_and_execute_alert(alert, cfg, state, positions, None, tg_client, None, notify=False)
                 # Pending tx recorded; second feed alert is blocked!
@@ -851,6 +1236,10 @@ class ExecutionAndRecoveryTests(unittest.IsolatedAsyncioTestCase):
             bad_state = RiskState(bad_state_path)
             self.assertTrue(bad_state.load_error)
             self.assertIn("손상", bad_state.check_limits(56, "0x1", cfg) or "")
+            self.assertTrue(bad_state_path.with_suffix(".json.halted").is_file())
+            restarted = RiskState(bad_state_path)
+            self.assertTrue(restarted.load_error)
+            self.assertIn("손상", restarted.check_limits(56, "0x1", cfg) or "")
 
             # 7) /sell non-numeric percentage handled gracefully, /pos shows 수동전용
             tg = AsyncMock()

@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import time
 
 import httpx
 
@@ -24,23 +25,34 @@ EXCHANGES = (
 
 
 class VerifiedCaCache:
-    def __init__(self, chain_ids=(56, 1, 8453, 42161, 10, 137), interval_sec=1800):
+    def __init__(self, chain_ids=(56, 1, 8453, 42161, 10, 137), interval_sec=1800, source_ttl_sec: float = 7200.0):
         self.chain_ids = tuple(dict.fromkeys(chain_ids))
         self.interval_sec = interval_sec
         self.verified: set[tuple[int, str]] = set()
         # Per-source retention so a partial API outage never wipes healthy sources.
         self._by_source: dict[str, dict[tuple[int, str], set[str]]] = {}
+        self._source_updated: dict[str, float] = {}
+        self.source_ttl_sec = source_ttl_sec
+        self._next_expiry = float("inf")
         self.verified_symbols: dict[tuple[int, str], set[str]] = {}
         self.venue_symbols: dict[tuple[int, str], dict[str, str]] = {}
 
     def is_ready(self) -> bool:
-        return bool(self.verified)
+        self._expire_sources()
+        return bool(self.verified) and (not self._source_updated or
+                                        time.monotonic() - max(self._source_updated.values()) <= self.source_ttl_sec)
+
+    def _expire_sources(self) -> None:
+        if time.monotonic() > self._next_expiry:
+            self._rebuild_index()
 
     def is_verified(self, chain_id: int, token_ca: str) -> bool:
+        self._expire_sources()
         return (chain_id, token_ca.lower()) in self.verified
 
     def matches_symbol(self, chain_id: int, token_ca: str, symbol: str) -> bool:
         """Check whether symbol matches known symbols for (chain_id, token_ca) when metadata exists."""
+        self._expire_sources()
         known = self.verified_symbols.get((chain_id, token_ca.lower()))
         if not known:
             return True
@@ -49,23 +61,30 @@ class VerifiedCaCache:
 
     def preferred_venues(self, chain_id: int, token_ca: str) -> dict[str, str]:
         """Return {venue_name: symbol} for exchanges that explicitly list this CA."""
+        self._expire_sources()
         return dict(self.venue_symbols.get((chain_id, token_ca.lower()), {}))
 
     def _rebuild_index(self) -> None:
         merged: set[tuple[int, str]] = set()
         symbols: dict[tuple[int, str], set[str]] = {}
         venues: dict[tuple[int, str], dict[str, str]] = {}
+        now = time.monotonic()
+        self._next_expiry = float("inf")
         for source_name, mapping in self._by_source.items():
+            if source_name in self._source_updated:
+                expires = self._source_updated[source_name] + self.source_ttl_sec
+                if now > expires:
+                    continue
+                self._next_expiry = min(self._next_expiry, expires)
             for key, syms in mapping.items():
                 merged.add(key)
                 if syms:
                     symbols.setdefault(key, set()).update(syms)
                     if source_name != "LIFI":
-                        venues.setdefault(key, {})[source_name] = next(iter(syms))
-        if merged:
-            self.verified = merged
-            self.verified_symbols = symbols
-            self.venue_symbols = venues
+                        venues.setdefault(key, {})[source_name] = sorted(syms)[0]
+        self.verified = merged
+        self.verified_symbols = symbols
+        self.venue_symbols = venues
 
     async def refresh_once(self, client=None) -> int:
         if client is None:
@@ -90,7 +109,7 @@ class VerifiedCaCache:
             chains = ",".join(map(str, sorted(self.chain_ids, key=lambda cid: cid != 1)))
             payload = await fetch(f"{LIFI}?chains={chains}")
             for cid in self.chain_ids:
-                for token in payload.get("tokens", {}).get(str(cid), []):
+                for token in payload["tokens"].get(str(cid), []):
                     if isinstance(token, dict):
                         record(bucket, cid, token.get("address"), token.get("symbol"))
             return "LIFI", bucket
@@ -98,7 +117,9 @@ class VerifiedCaCache:
         async def load_exchange(venue, url, symbol_field, chain_field, address_field, chain_map):
             bucket: dict[tuple[int, str], set[str]] = {}
             payload = await fetch(url)
-            coins = payload.get("data", []) if isinstance(payload, dict) else payload
+            coins = payload["data"] if isinstance(payload, dict) else payload
+            if not isinstance(coins, list):
+                raise ValueError("invalid currency list")
             for coin in coins:
                 if not isinstance(coin, dict):
                     continue
@@ -116,16 +137,15 @@ class VerifiedCaCache:
             *(load_exchange(*source) for source in EXCHANGES),
             return_exceptions=True,
         )
-        updated = False
+        now = time.monotonic()
         for item in results:
             if isinstance(item, BaseException):
                 log.debug("CA cache source refresh failed: %s", item)
                 continue
             source_name, bucket = item
-            if bucket:
-                self._by_source[source_name] = bucket
-                updated = True
-        if updated:
+            self._by_source[source_name] = bucket
+            self._source_updated[source_name] = now
+        if self._by_source:
             self._rebuild_index()
         return len(self.verified)
 

@@ -8,7 +8,7 @@ from .config import SLUG_TO_CHAIN_ID
 
 EVM_ADDRESS_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
 SPIKE_LINE_RE = re.compile(
-    r"(?m)^(?:\*\*)?([^\n*|]+?)\s*\|\s*([+-]?[0-9]+(?:\.[0-9]+)?)%\s*\(([^)]+)\)(?:\*\*)?\s*$"
+    r"(?m)^[ \t]*(?:\*\*)?([^\n*|]+?)\s*\|\s*([+-]?[0-9]+(?:\.[0-9]+)?)%\s*\(([^)]+)\)(?:\*\*)?\s*$"
 )
 DEX_LINE_RE = re.compile(r"(dex:[^\s:]+(?::[^\s:]+)+)\s*:\s*([0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)")
 CA_LINE_RE = re.compile(r"CA:\s*`?(0x[0-9a-fA-F]{40})`?")
@@ -26,6 +26,9 @@ class SpikeAlert:
     reported_price: float
     token_ca: str
     pool_id: str | None
+    pool_tokens: tuple[str, str] | None = None
+    pool_fee: int | None = None
+    verified_proto: str | None = None
 
 
 def parse_ingchat_spike_message(text: str) -> list[SpikeAlert]:
