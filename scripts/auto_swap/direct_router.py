@@ -1,11 +1,13 @@
 """Build exact-input router calldata locally from factory-verified pool metadata."""
 from __future__ import annotations
 
+import asyncio
 import re
 import time
 from collections import OrderedDict
 from decimal import Decimal
 
+import httpx
 from eth_abi import decode, encode
 from web3 import Web3
 
@@ -58,6 +60,8 @@ _pool_tokens: OrderedDict[tuple[int, str], tuple[str, str]] = OrderedDict()
 _pool_fees: OrderedDict[tuple[int, str], int] = OrderedDict()
 _verified_pools: OrderedDict[tuple[int, str, str], bool] = OrderedDict()
 _wrap_fee_cache: OrderedDict[tuple[int, str, str], tuple[float, int | None]] = OrderedDict()
+_gas_price_cache: dict[int, tuple[float, int]] = {}
+_direct_decimals_cache: OrderedDict[tuple[int, str], int] = OrderedDict()
 
 
 def _remember(cache, key, value):
@@ -147,33 +151,46 @@ def _v3_path(pay, wrap_fee, wrapped, pool_fee, target) -> bytes:
             + pool_fee.to_bytes(3, "big") + bytes.fromhex(target[2:]))
 
 
+def _quote_call(chain_id, proto, path, fees, amount):
+    if proto == "v2":
+        to = DIRECT_ROUTERS[chain_id, proto]
+        data = _calldata("getAmountsOut", ["uint256", "address[]"], [amount, path])
+    elif proto == "v3":
+        to = _QUOTER_V2[chain_id]
+        if len(path) == 2:
+            data = _calldata("quoteExactInputSingle", ["(address,address,uint256,uint24,uint160)"],
+                             [(path[0], path[1], amount, fees[0], 0)])
+        else:
+            packed = _v3_path(path[0], fees[0], path[1], fees[1], path[2])
+            data = _calldata("quoteExactInput", ["bytes", "uint256"], [packed, amount])
+    else:
+        raise ValueError("unsupported direct protocol")
+    return {"to": Web3.to_checksum_address(to), "data": "0x" + data.hex()}
+
+
+def _decode_quote_out(proto, raw, amount, path):
+    if proto == "v2":
+        amounts, = decode(["uint256[]"], raw)
+        if len(amounts) != len(path) or amounts[0] != amount:
+            raise ValueError("unexpected getAmountsOut response")
+        return amounts[-1]
+    out, = decode(["uint256"], raw[:32])
+    return out
+
+
+def _buy_path(pay, target, quote, pool_fee, wrap_fee):
+    if pay.lower() == quote.lower():
+        return [pay, target], [pool_fee]
+    return [pay, quote, target], [wrap_fee, pool_fee]
+
+
 def quote_direct_buy_out(w3, chain_id, proto, pay_token, token_ca, amount_in_atomic,
                          pool_fee, wrap_fee, quote_token) -> int | None:
     """Read the expected output of the exact route being built."""
     try:
-        single = pay_token.lower() == quote_token.lower()
-        if proto == "v2":
-            to = DIRECT_ROUTERS[chain_id, proto]
-            path = [pay_token, token_ca] if single else [pay_token, quote_token, token_ca]
-            data = _calldata("getAmountsOut", ["uint256", "address[]"], [amount_in_atomic, path])
-        elif proto == "v3":
-            to = _QUOTER_V2[chain_id]
-            if single:
-                data = _calldata("quoteExactInputSingle", ["(address,address,uint256,uint24,uint160)"],
-                                 [(pay_token, token_ca, amount_in_atomic, pool_fee, 0)])
-            else:
-                path = _v3_path(pay_token, wrap_fee, quote_token, pool_fee, token_ca)
-                data = _calldata("quoteExactInput", ["bytes", "uint256"], [path, amount_in_atomic])
-        else:
-            return None
-        raw = w3.eth.call({"to": Web3.to_checksum_address(to), "data": "0x" + data.hex()})
-        if proto == "v2":
-            amounts, = decode(["uint256[]"], raw)
-            if len(amounts) != len(path) or amounts[0] != amount_in_atomic:
-                return None
-            out = amounts[-1]
-        else:
-            out, = decode(["uint256"], raw[:32])
+        path, fees = _buy_path(pay_token, token_ca, quote_token, pool_fee, wrap_fee)
+        raw = w3.eth.call(_quote_call(chain_id, proto, path, fees, amount_in_atomic))
+        out = _decode_quote_out(proto, raw, amount_in_atomic, path)
         return out if out > 0 else None
     except Exception:
         return None
@@ -244,12 +261,17 @@ def build_direct_buy_tx(
             return None
         expected = quote_direct_buy_out(w3, chain_id, proto, pay, target, amount_in_atomic, fee, wrap_fee, quote)
         if expected is not None:
-            num, den = Decimal(str(max_slippage)).as_integer_ratio()
-            min_out = max(min_out, expected * (den - num) // den)
+            min_out = max(min_out, _minimum_output(expected, max_slippage))
 
+    return _swap_request(router, proto, pay, target, quote, fee, wrap_fee, amount_in_atomic,
+                         recipient, min_out, deadline_sec)
+
+
+def _swap_request(router, proto, pay, target, quote, fee, wrap_fee, amount_in_atomic,
+                  recipient, min_out, deadline_sec):
     deadline = int(time.time()) + deadline_sec
     if proto == "v2":
-        path = [pay, target] if quote == pay else [pay, wrapped, target]
+        path = [pay, target] if quote == pay else [pay, quote, target]
         name = "swapExactTokensForTokens"
         types = ["uint256", "uint256", "address[]", "address", "uint256"]
         args = [amount_in_atomic, min_out, path, recipient, deadline]
@@ -260,7 +282,7 @@ def build_direct_buy_tx(
     else:
         name = "exactInput"
         types = ["(bytes,address,uint256,uint256)"]
-        path = _v3_path(pay, wrap_fee, wrapped, fee, target)
+        path = _v3_path(pay, wrap_fee, quote, fee, target)
         args = [(path, recipient, amount_in_atomic, min_out)]
     data = _calldata(name, types, args)
     if proto == "v3" and deadline_sec > 0:
@@ -268,3 +290,194 @@ def build_direct_buy_tx(
     return {"to": router, "data": "0x" + data.hex(),
             "value": "0x0", "gasLimit": hex(280_000 if proto == "v2" else 350_000),
             "router": router, "protocol": proto, "minAmountOut": str(min_out)}
+
+
+async def _async_rpc_call(client: httpx.AsyncClient, rpc_url: str, method: str, params: list):
+    response = await client.post(rpc_url, json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
+                                 timeout=5.0)
+    response.raise_for_status()
+    body = response.json()
+    if "error" in body:
+        raise ValueError(f"{method} RPC error")
+    return body["result"]
+
+
+async def _read_word(client, rpc_url, to, data, abi_type):
+    raw = await _async_rpc_call(client, rpc_url, "eth_call", [{"to": to, "data": data}, "latest"])
+    value, = decode([abi_type], bytes.fromhex(raw.removeprefix("0x")))
+    return value
+
+
+async def _factory_pool_async(client, rpc_url, chain_id, proto, t0, t1, fee):
+    dex = ROUTER_DEX[chain_id, proto]
+    if proto == "v2":
+        factory = V2_FACTORIES[chain_id][dex]
+        data = _calldata("getPair", ["address", "address"], [t0, t1])
+    else:
+        factory = V3_FACTORIES[chain_id][dex]
+        data = _calldata("getPool", ["address", "address", "uint24"], [t0, t1, fee])
+    return await _read_word(client, rpc_url, factory, "0x" + data.hex(), "address")
+
+
+async def _find_v3_wrap_fee_async(client, rpc_url, chain_id, pay, wrapped) -> int | None:
+    key = chain_id, pay, wrapped
+    cached = _wrap_fee_cache.get(key)
+    if cached is not None and time.monotonic() - cached[0] < 300:
+        return cached[1]
+    fees = _V3_WRAP_FEE_CANDIDATES[chain_id]
+    try:
+        pools = await asyncio.gather(*(
+            _factory_pool_async(client, rpc_url, chain_id, "v3", pay, wrapped, fee) for fee in fees
+        ))
+        existing = [(fee, pool) for fee, pool in zip(fees, pools) if pool != _ZERO_ADDR]
+        liquidity = await asyncio.gather(*(
+            _read_word(client, rpc_url, pool, "0x1a686502", "uint128") for _, pool in existing
+        ))
+    except Exception:
+        return None
+    best_fee = None
+    best_liquidity = 0
+    for (fee, _), active in zip(existing, liquidity):
+        if active > best_liquidity:
+            best_fee, best_liquidity = fee, active
+    _remember(_wrap_fee_cache, key, (time.monotonic(), best_fee))
+    return best_fee
+
+
+async def _pool_meta_async(client, rpc_url, chain_id, proto, pool):
+    key = chain_id, pool
+    verified_key = chain_id, proto, pool
+    verified = _verified_pools.get(verified_key)
+    if verified is False:
+        return None
+    tokens, fee = _pool_tokens.get(key), _pool_fees.get(key)
+    if tokens is None or (proto == "v3" and fee is None):
+        reads = [_read_word(client, rpc_url, pool, selector, "address")
+                 for selector in ("0x0dfe1681", "0xd21220a7")]
+        if proto == "v3":
+            reads.append(_read_word(client, rpc_url, pool, "0xddca3f43", "uint24"))
+        t0, t1, *fees = await asyncio.gather(*reads)
+        tokens = t0, t1
+        fee = fees[0] if fees else None
+        verified = None
+    if verified is None:
+        canonical = await _factory_pool_async(client, rpc_url, chain_id, proto, *tokens, fee)
+        verified = canonical == pool and canonical != _ZERO_ADDR
+        _remember(_verified_pools, verified_key, verified)
+        if not verified:
+            return None
+        _remember(_pool_tokens, key, tokens)
+        if proto == "v3":
+            _remember(_pool_fees, key, fee)
+    return tokens[0], tokens[1], fee
+
+
+async def _direct_decimals(client, rpc_url, chain_id, target):
+    key = chain_id, target
+    decimals = _direct_decimals_cache.get(key)
+    if decimals is None:
+        decimals = await _read_word(client, rpc_url, target, "0x313ce567", "uint8")
+        _remember(_direct_decimals_cache, key, decimals)
+    return decimals
+
+
+async def _direct_gas_price(client, rpc_url, chain_id):
+    cached = _gas_price_cache.get(chain_id)
+    if cached is not None and time.monotonic() - cached[0] < 5:
+        return cached[1]
+    price = int(await _async_rpc_call(client, rpc_url, "eth_gasPrice", []), 16)
+    if price < 0:
+        raise ValueError("invalid gas price")
+    # Only ETH and BSC have direct routers, so this cache has at most two entries.
+    _gas_price_cache[chain_id] = time.monotonic(), price
+    return price
+
+
+async def _route_output(client, rpc_url, chain_id, proto, path, fees, amount):
+    call = _quote_call(chain_id, proto, path, fees, amount)
+    raw = await _async_rpc_call(client, rpc_url, "eth_call", [call, "latest"])
+    return _decode_quote_out(proto, bytes.fromhex(raw.removeprefix("0x")), amount, path)
+
+
+def _minimum_output(expected, max_slippage):
+    num, den = Decimal(str(max_slippage)).as_integer_ratio()
+    return expected * (den - num) // den
+
+
+async def quote_direct_buy_async(
+    client, rpc_url, chain_id, dex_tag, pool_address, pay_token, token_ca, amount_in_atomic,
+    wallet_address, max_slippage, *, cex_cache=None, pool_meta=None, verified_proto=None, deadline_sec=120,
+) -> dict | None:
+    try:
+        proto = detect_protocol(dex_tag, chain_id=chain_id)
+        router = DIRECT_ROUTERS.get((chain_id, proto))
+        if (not router or not re.fullmatch(r"0x[0-9a-fA-F]{40}", pool_address or "")
+                or amount_in_atomic <= 0 or not 0 <= max_slippage <= 1 or deadline_sec <= 0):
+            return None
+        if pool_meta is None or not verified_proto or f":{verified_proto}:" not in dex_tag.lower():
+            pool_meta = await _pool_meta_async(client, rpc_url, chain_id, proto, pool_address.lower())
+            if pool_meta is None:
+                return None
+        t0, t1, fee = pool_meta
+        t0, t1, pay, target = t0.lower(), t1.lower(), pay_token.lower(), token_ca.lower()
+        if target not in (t0, t1) or pay == target:
+            return None
+        quote = t1 if target == t0 else t0
+        wrapped = WRAPPED_NATIVE[chain_id]
+        if quote not in (pay, wrapped):
+            return None
+        wrap_fee = None
+        if proto == "v3":
+            if not isinstance(fee, int) or not 0 < fee < 1_000_000:
+                return None
+            if quote != pay:
+                wrap_fee = await _find_v3_wrap_fee_async(client, rpc_url, chain_id, pay, wrapped)
+                if wrap_fee is None:
+                    return None
+
+        path, fees = _buy_path(pay, target, quote, fee, wrap_fee)
+        expected, decimals, gas_price = await asyncio.gather(
+            _route_output(client, rpc_url, chain_id, proto, path, fees, amount_in_atomic),
+            _direct_decimals(client, rpc_url, chain_id, target),
+            _direct_gas_price(client, rpc_url, chain_id),
+        )
+        min_out = _minimum_output(expected, max_slippage)
+        if min_out <= 1:
+            return None
+        tx = _swap_request(router, proto, pay, target, quote, fee, wrap_fee, amount_in_atomic,
+                           wallet_address, min_out, deadline_sec)
+        tx["chainId"] = chain_id
+        bid = cex_cache.get_best_bid("BNB" if chain_id == 56 else "ETH") if cex_cache is not None else None
+        native_usd = bid[1] if bid else (600.0 if chain_id == 56 else 2500.0)
+        gas_usd = int(tx["gasLimit"], 16) * gas_price / 1e18 * native_usd
+        return {
+            "_direct": True,
+            "_direct_meta": {"proto": proto, "router": router, "pool_fee": fee,
+                             "wrap_fee": wrap_fee, "quote_token": quote},
+            "action": {"fromChainId": chain_id, "toChainId": chain_id, "fromAddress": wallet_address,
+                       "toAddress": wallet_address, "fromToken": {"address": pay_token},
+                       "toToken": {"address": token_ca, "decimals": decimals}, "fromAmount": str(amount_in_atomic)},
+            "estimate": {"toAmount": str(expected), "toAmountMin": str(min_out),
+                         "gasCosts": [{"amountUSD": f"{gas_usd:.4f}"}], "feeCosts": []},
+            "transactionRequest": tx,
+        }
+    except Exception:
+        return None
+
+
+async def quote_direct_sell_async(
+    client, rpc_url, chain_id, direct_meta, token_ca, pay_token, token_amount_atomic, max_slippage,
+) -> dict | None:
+    try:
+        if token_amount_atomic <= 0 or not 0 <= max_slippage <= 1:
+            return None
+        proto = direct_meta["proto"]
+        path, fees = _buy_path(pay_token, token_ca, direct_meta["quote_token"],
+                               direct_meta["pool_fee"], direct_meta["wrap_fee"])
+        expected = await _route_output(client, rpc_url, chain_id, proto, path[::-1], fees[::-1], token_amount_atomic)
+        min_out = _minimum_output(expected, max_slippage)
+        if min_out <= 0:
+            return None
+        return {"estimate": {"toAmount": str(expected), "toAmountMin": str(min_out)}, "_direct": True}
+    except Exception:
+        return None

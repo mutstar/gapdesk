@@ -207,7 +207,7 @@ class BotConfig:
     ws_enabled: bool = True
     ws_urls: dict[int, str] = field(default_factory=lambda: DEFAULT_WS_URLS.copy())
     require_verified_ca: bool = True
-    exploit_drop_pct: float = 90.0
+    exploit_drop_pct: float = 75.0
     direct_router_enabled: bool = True
     cex_cache_max_age_sec: float = 15.0
     min_ws_quote_usd: float = 2000.0
@@ -259,7 +259,7 @@ class BotConfig:
             token_cooldown_sec=int(os.getenv("AUTO_SWAP_COOLDOWN_SEC", "1800")),
             min_drop_pct=float(os.getenv("AUTO_SWAP_MIN_DROP_PCT", "50")),
             max_drop_pct=float(os.getenv("AUTO_SWAP_MAX_DROP_PCT", "99.99")),
-            exploit_drop_pct=float(os.getenv("AUTO_SWAP_EXPLOIT_DROP_PCT", "90")),
+            exploit_drop_pct=float(os.getenv("AUTO_SWAP_EXPLOIT_DROP_PCT", "75")),
             min_pool_liquidity_usd=float(os.getenv("AUTO_SWAP_MIN_LIQUIDITY_USD", "20000")),
             require_cex_listing=os.getenv("AUTO_SWAP_REQUIRE_CEX", "1") != "0",
             require_verified_ca=os.getenv("AUTO_SWAP_REQUIRE_VERIFIED_CA", "1") != "0",

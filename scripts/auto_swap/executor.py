@@ -17,6 +17,7 @@ import math
 import os
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -463,9 +464,13 @@ def _probe_local_funds(
     """Return (has_stable, has_gas, (gas_price, native_bal, token_bal)) without redundant RPC calls."""
     try:
         token_c = w3.eth.contract(address=Web3.to_checksum_address(pay_token), abi=ERC20_MIN_ABI)
-        token_bal = int(token_c.functions.balanceOf(address).call())
-        gas_price = int(w3.eth.gas_price * gas_multiplier)
-        native_bal = int(w3.eth.get_balance(address))
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            token_read = pool.submit(token_c.functions.balanceOf(address).call)
+            price_read = pool.submit(lambda: w3.eth.gas_price)
+            native_read = pool.submit(w3.eth.get_balance, address)
+            token_bal = int(token_read.result())
+            gas_price = int(price_read.result() * gas_multiplier)
+            native_bal = int(native_read.result())
         return token_bal >= buy_atomic, native_bal >= gas_price * 250_000, (gas_price, native_bal, token_bal)
     except Exception:
         return False, False, None
@@ -516,6 +521,22 @@ def _explorer_url(chain_id: int, tx_hash: str | None) -> str | None:
         return None
     normalized = tx_hash if tx_hash.startswith("0x") else f"0x{tx_hash}"
     return f"{EVM_CHAINS[chain_id].explorer}/tx/{normalized}"
+
+
+def _fallback_premium_error(quote, guard, cfg):
+    if not (cfg.require_cex_listing or guard.exploit_mode):
+        return None
+    token = (quote.get("action") or {}).get("toToken") or {}
+    raw = str(token.get("decimals"))
+    if not raw.isascii() or not raw.isdigit() or not 0 <= int(raw) <= 36:
+        return "토큰 decimals 미확인"
+    if not guard.cex_price or not math.isfinite(guard.cex_price) or guard.cex_price <= 0:
+        return "CEX 가격 미확인"
+    quantity = int(quote["estimate"]["toAmountMin"]) / (10 ** int(raw))
+    premium = (guard.cex_price * quantity / cfg.buy_usdc - 1.0) * 100.0
+    if quantity <= 0 or not math.isfinite(premium) or not premium >= cfg.min_cex_premium_pct:
+        return "CEX 프리미엄 부족"
+    return None
 
 
 def _execute_sync(
@@ -590,8 +611,12 @@ def _execute_sync(
     if has_stable and has_gas:
         receipt_logs: list[Any] = []
         result = None
-        if cfg.direct_router_enabled and alert.chain_id in (1, 56):
-            quote_min_out = int(((guard.buy_quote or {}).get("estimate") or {}).get("toAmountMin") or "0")
+        buy_quote = guard.buy_quote or {}
+        direct_quote = None
+        if buy_quote.get("_direct") is True:
+            direct_quote = buy_quote
+        elif cfg.direct_router_enabled and alert.chain_id in (1, 56):
+            quote_min_out = int((buy_quote.get("estimate") or {}).get("toAmountMin") or "0")
             direct = build_direct_buy_tx(
                 w3_target, alert.chain_id, alert.dex_tag, alert.pool_id,
                 pay_token, alert.token_ca, buy_atomic, acct.address,
@@ -601,21 +626,38 @@ def _execute_sync(
                 ) else None,
             )
             if direct:
-                try:
-                    result = _send_lifi_tx(
-                        w3_target, acct, alert.chain_id, pay_token, buy_atomic,
-                        {"transactionRequest": direct}, cfg, receipt_logs,
-                        allowed_spender=direct["router"],
-                        state=state, on_before_broadcast=register_buy, on_broadcast=log_broadcast,
-                        prefetched=prefetched,
-                        approve_cap_atomic=daily_cap_atomic,
-                    )
-                except _DirectSimulationFailed:
-                    prefetched = None  # Refresh balances after possible approve tx
+                direct_quote = {"transactionRequest": direct}
+        if direct_quote is not None:
+            try:
+                result = _send_lifi_tx(
+                    w3_target, acct, alert.chain_id, pay_token, buy_atomic,
+                    direct_quote, cfg, receipt_logs,
+                    allowed_spender=direct_quote["transactionRequest"]["router"],
+                    state=state, on_before_broadcast=register_buy, on_broadcast=log_broadcast,
+                    prefetched=prefetched, approve_cap_atomic=daily_cap_atomic,
+                )
+            except _DirectSimulationFailed:
+                prefetched = None  # Refresh balances after possible approve tx
         if result is None:
+            if buy_quote.get("_direct"):
+                try:
+                    buy_quote = asyncio.run(_quote_sync_wrapper(
+                        from_chain_id=alert.chain_id, to_chain_id=alert.chain_id, from_token=pay_token,
+                        to_token=alert.token_ca, from_amount=str(buy_atomic), wallet_address=acct.address,
+                        slippage=cfg.max_slippage,
+                    ))
+                    gas_usd = estimate_gas_usd(buy_quote, strict=True)
+                    if not 0 <= gas_usd <= cfg.max_gas_usd:
+                        return ExecutionResult(False, False, "LI.FI 대체 견적 가스비 초과")
+                    premium_error = _fallback_premium_error(buy_quote, guard, cfg)
+                    if premium_error:
+                        return ExecutionResult(False, False, f"LI.FI 대체 견적 {premium_error}")
+                    pending_meta["gas_usd"] = gas_usd
+                except Exception as exc:
+                    return ExecutionResult(False, False, f"LI.FI 대체 견적 실패: {sanitize_text(str(exc))}")
             result = _send_lifi_tx(
                 w3_target, acct, alert.chain_id, pay_token, buy_atomic,
-                guard.buy_quote or {}, cfg, receipt_logs,
+                buy_quote, cfg, receipt_logs,
                 state=state, on_before_broadcast=register_buy, on_broadcast=log_broadcast,
                 prefetched=prefetched,
                 approve_cap_atomic=daily_cap_atomic,
@@ -638,7 +680,7 @@ def _execute_sync(
             ok, False, f"동일체인 {status}", tx_hash, app_hash, exp, False,
             pending=is_pending, received_token_atomic=received_token_atomic,
             already_settled=already_settled, nonce=pending_meta["nonce"],
-            gas_fee_usd=float(guard.buy_gas_usd or 0.0), from_chain_id=alert.chain_id,
+            gas_fee_usd=pending_meta["gas_usd"], from_chain_id=alert.chain_id,
         )
 
     # Path 2: Cross-chain fallback from BSC USDT (+ destination gas via LI.FI fromAmountForGas).
@@ -684,17 +726,9 @@ def _execute_sync(
                 False, False, f"크로스체인 가스비 초과 (${x_gas_usd:.2f} > ${cfg.max_gas_usd:.2f})",
                 cross_chain=True,
             )
-        to_token_meta = (xquote.get("action") or {}).get("toToken") or {}
-        if cfg.require_cex_listing or guard.exploit_mode:
-            raw_decimals = to_token_meta.get("decimals")
-            if not str(raw_decimals).isascii() or not str(raw_decimals).isdigit() or not 0 <= int(raw_decimals) <= 36:
-                return ExecutionResult(False, False, "크로스체인 토큰 decimals 미확인", cross_chain=True)
-            if not guard.cex_price or not math.isfinite(guard.cex_price) or guard.cex_price <= 0:
-                return ExecutionResult(False, False, "크로스체인 CEX 가격 미확인", cross_chain=True)
-            quantity = int(xquote["estimate"]["toAmountMin"]) / (10 ** int(raw_decimals))
-            premium = (guard.cex_price * quantity / cfg.buy_usdc - 1.0) * 100.0
-            if quantity <= 0 or not math.isfinite(premium) or not premium >= cfg.min_cex_premium_pct:
-                return ExecutionResult(False, False, "크로스체인 CEX 프리미엄 부족", cross_chain=True)
+        premium_error = _fallback_premium_error(xquote, guard, cfg)
+        if premium_error:
+            return ExecutionResult(False, False, f"크로스체인 {premium_error}", cross_chain=True)
 
         action_from_amount = (xquote.get("action") or {}).get("fromAmount")
         spend_hub_atomic = int(action_from_amount) if action_from_amount else total_hub_atomic

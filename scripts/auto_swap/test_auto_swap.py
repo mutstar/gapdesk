@@ -116,6 +116,66 @@ def mock_account(address: str = "0x" + "aa" * 20):
 
 
 class AutoSwapTests(unittest.TestCase):
+    def test_prebuilt_direct_execution_and_fresh_lifi_fallback(self):
+        alert = parse_ingchat_spike_message(REAL_ACE_MSG)[0]
+        alert = replace(alert, dex_tag="dex:pancakeswap:v2:bsc", pool_id="0x" + "33" * 20)
+        account = mock_account()
+        pay = executor.EVM_CHAINS[56].usdt
+        router = direct_router.DIRECT_ROUTERS[56, "v2"]
+        direct = fake_quote(str(100 * 10**18), decimals=18)
+        direct["_direct"] = True
+        direct["transactionRequest"].update(to=router, router=router)
+        guard = GuardrailResult(True, "ok", buy_quote=direct, cex_price=1, buy_gas_usd=0.25)
+        prefetched = (10**9, 10**18, 50 * 10**18)
+        sent = (True, "confirmed", None, None, False)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = BotConfig(1, "x", dry_run=False, private_key="mock", buy_usdc=50, max_gas_usd=5,
+                            state_file=Path(tmp) / "state.json", trade_log=Path(tmp) / "trade.jsonl")
+            state = RiskState(cfg.state_file)
+            with patch.object(executor.Account, "from_key", return_value=account), \
+                 patch.object(executor, "_web3"), \
+                 patch.object(executor, "_probe_local_funds", return_value=(True, True, prefetched)), \
+                 patch.object(executor, "build_direct_buy_tx") as build, \
+                 patch.object(executor, "_send_lifi_tx", return_value=sent) as send, \
+                 patch.object(executor, "_quote_sync_wrapper") as fetch:
+                result = executor._execute_sync(alert, guard, cfg, state)
+                self.assertTrue(result.executed, result.status)
+                self.assertIs(send.call_args.args[5], direct)
+                self.assertEqual(send.call_args.kwargs["allowed_spender"], router)
+                self.assertIs(send.call_args.kwargs["prefetched"], prefetched)
+                fetch.assert_not_awaited()
+
+                for label, fallback, accepted, fast in (
+                    ("valid", fake_quote(str(60 * 10**6), 2.0, decimals=6), True, False),
+                    ("excess gas", fake_quote(str(60 * 10**6), 6.0, decimals=6), False, False),
+                    ("unknown gas", fake_quote(str(60 * 10**6), None, decimals=6), False, False),
+                    ("low premium", fake_quote(str(51 * 10**6), 2.0, decimals=6), False, False),
+                    ("fast low premium", fake_quote(str(51 * 10**6), 2.0, decimals=6), False, True),
+                    ("unknown decimals", fake_quote(str(60 * 10**6)), False, False),
+                    ("quote unavailable", None, False, False),
+                ):
+                    with self.subTest(label=label):
+                        send.reset_mock()
+                        send.side_effect = [executor._DirectSimulationFailed(), sent]
+                        fetch.reset_mock()
+                        fetch.return_value = fallback
+                        fetch.side_effect = None if fallback else TimeoutError()
+                        result = executor._execute_sync(alert, replace(guard, exploit_mode=fast),
+                                                        replace(cfg, require_cex_listing=not fast), state)
+                        self.assertEqual(result.executed, accepted, result.status)
+                        self.assertFalse(result.dry_run)
+                        fetch.assert_awaited_once_with(from_chain_id=56, to_chain_id=56, from_token=pay,
+                                                       to_token=alert.token_ca, from_amount=str(prefetched[2]),
+                                                       wallet_address=account.address, slippage=cfg.max_slippage)
+                        self.assertEqual(send.call_count, 2 if accepted else 1)
+                        if accepted:
+                            self.assertIs(send.call_args.args[5], fallback)
+                            self.assertNotIn("allowed_spender", send.call_args.kwargs)
+                            self.assertIsNone(send.call_args.kwargs["prefetched"])
+                            self.assertEqual(result.gas_fee_usd, 2.0)
+                build.assert_not_called()
+
     def test_v2_sync_reserve_ratio(self):
         self.assertEqual(decode_v2_sync_ratio(f"0x{8:064x}{2:064x}"), 0.25)
         for reserves in ((0, 2), (8, 0)):
@@ -149,10 +209,16 @@ class AutoSwapTests(unittest.TestCase):
             self.assertEqual(blocked.reason, "미검증/사칭 CA 토큰 (공식 거래소·LI.FI 목록 미등록)")
             for check in (quote, supply, liquidity, cex):
                 check.assert_not_called()
-            passed = asyncio.run(evaluate_alert(alert, cfg, state, **checks))
+            passed = asyncio.run(evaluate_alert(replace(alert, change_pct=-60.0), cfg, state, **checks))
             self.assertTrue(passed.ok, passed.reason)
+            self.assertFalse(passed.exploit_mode)
             self.assertEqual(quote.await_count, 2)
             supply.assert_awaited_once()
+            quote.reset_mock()
+            fast = asyncio.run(evaluate_alert(alert, cfg, state, **checks))
+            self.assertTrue(fast.ok, fast.reason)
+            self.assertTrue(fast.exploit_mode)
+            self.assertEqual(quote.await_count, 1)
 
     def test_parser_extracts_markdown_and_plain_raw_text_and_scientific_notation(self):
         indented = REAL_ACE_MSG.replace("**ACE |", "  **ACE |")
@@ -304,6 +370,78 @@ class AutoSwapTests(unittest.TestCase):
 
 
 class PreflightTests(unittest.IsolatedAsyncioTestCase):
+    async def test_verified_direct_guard_routes_and_lifi_fallbacks(self):
+        original = parse_ingchat_spike_message(REAL_ACE_MSG)[0]
+        pay = executor.EVM_CHAINS[56].usdt
+        pool = "0x" + "33" * 20
+        cache = VerifiedCaCache()
+        cache.verified.add((56, original.token_ca))
+        amount = str(50 * 10**18)
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = BotConfig(1, "x", buy_usdc=50, state_file=Path(tmp) / "s.json")
+            state = RiskState(cfg.state_file)
+            for proto in ("v2", "v3"):
+                for drop, miss in ((-60, None), (-75, None), (-60, "buy"), (-60, "sell")):
+                    with self.subTest(proto=proto, drop=drop, miss=miss):
+                        tag = f"pancakeswap:{proto}"
+                        alert = replace(original, change_pct=drop, pool_id=pool, dex_tag=f"dex:{tag}:bsc",
+                                        pool_tokens=(pay, original.token_ca), verified_proto=tag,
+                                        pool_fee=500 if proto == "v3" else None)
+                        buy = AsyncMock(wraps=direct_router.quote_direct_buy_async)
+                        sell = AsyncMock(wraps=direct_router.quote_direct_sell_async)
+                        if miss == "buy":
+                            buy.return_value = None
+                        if miss == "sell":
+                            sell.return_value = None
+                        lifi_inputs = []
+
+                        def transport(req):
+                            if req.method == "POST":
+                                body = json.loads(req.content)
+                                if body["method"] == "eth_gasPrice":
+                                    result = hex(10**9)
+                                else:
+                                    data = body["params"][0]["data"]
+                                    if data == "0x313ce567":
+                                        raw = encode(["uint8"], [18])
+                                    elif proto == "v2" and data.startswith("0xd06ca61f"):
+                                        amount_in, _ = decode(["uint256", "address[]"], bytes.fromhex(data[10:]))
+                                        raw = encode(["uint256[]"], [[amount_in, int(amount)]])
+                                    else:
+                                        self.assertEqual(data[:10], "0xc6a5026a")
+                                        raw = encode(["uint256"], [int(amount)])
+                                    result = "0x" + raw.hex()
+                                return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": result})
+                            self.assertEqual((req.method, req.url.host), ("GET", "li.quest"))
+                            p = req.url.params
+                            lifi_inputs.append(p["fromToken"])
+                            q = fake_quote(amount)
+                            q["action"] = {"fromChainId": 56, "toChainId": 56, "fromAmount": p["fromAmount"],
+                                           "toAddress": p["toAddress"], "fromToken": {"address": p["fromToken"]},
+                                           "toToken": {"address": p["toToken"], "decimals": 18}}
+                            return httpx.Response(200, json=q)
+
+                        with patch.dict(direct_router._gas_price_cache, clear=True), \
+                             patch.dict(direct_router._direct_decimals_cache, clear=True), \
+                             patch.object(guardrails, "quote_direct_buy_async", buy), \
+                             patch.object(guardrails, "quote_direct_sell_async", sell):
+                            async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
+                                result = await evaluate_alert(
+                                    alert, cfg, state, http_client=client, ca_cache=cache,
+                                    supply_fn=AsyncMock(return_value=None),
+                                    liquidity_fn=AsyncMock(return_value=(None, 50000)),
+                                    cex_fn=AsyncMock(return_value=(None, "Gate", 2, 100)),
+                                )
+                        self.assertTrue(result.ok, result.reason)
+                        self.assertEqual(bool(result.buy_quote.get("_direct")), miss != "buy")
+                        buy.assert_awaited_once()
+                        self.assertEqual(buy.await_args.kwargs["pool_meta"], (*alert.pool_tokens, alert.pool_fee))
+                        self.assertEqual(buy.await_args.kwargs["verified_proto"], tag)
+                        self.assertEqual(result.exploit_mode, drop == -75)
+                        self.assertEqual(sell.await_count, int(drop == -60 and miss != "buy"))
+                        expected_inputs = {"buy": [pay, original.token_ca], "sell": [original.token_ca], None: []}
+                        self.assertEqual(lifi_inputs, expected_inputs[miss])
+
     async def test_exploit_fast_track_requires_verified_ca_and_still_checks_supply_inflation(self):
         alert = replace(parse_ingchat_spike_message(REAL_ACE_MSG)[0], change_pct=-99.95)
         cache = VerifiedCaCache()
@@ -768,6 +906,123 @@ class DirectRouterTests(unittest.TestCase):
         self.assertIsNone(self.build(56, "uniswap", "v3", pay, pay, min_out=500))
         self.assertIsNone(self.build(56, "pancakeswap", "v2", pay, pay, min_out=500, canonical_pool="0x" + "99" * 20))
         self.assertIsNone(self.build(56, "uniswap", "v4", self.recipient, self.recipient, min_out=500))
+
+
+class AsyncDirectRouterTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        for cache in (direct_router._pool_tokens, direct_router._pool_fees, direct_router._verified_pools,
+                      direct_router._wrap_fee_cache, direct_router._gas_price_cache, direct_router._direct_decimals_cache):
+            patcher = patch.dict(cache, clear=True)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    async def test_buy_and_reverse_sell_calldata_and_rpc_counts(self):
+        pay, target, pool, wallet = ("0x" + c * 40 for c in "1234")
+        for chain, dex in ((56, "pancakeswap"), (1, "uniswap")):
+            for proto in ("v2", "v3"):
+                for multi in (False, True):
+                    with self.subTest(chain=chain, proto=proto, multi=multi):
+                        wrapped = direct_router.WRAPPED_NATIVE[chain]
+                        quote = wrapped if multi else pay
+                        path = [pay, wrapped, target] if multi else [pay, target]
+                        fee = 3000 if proto == "v3" else None
+                        meta = (target, quote, fee)
+                        router = direct_router.DIRECT_ROUTERS[chain, proto]
+                        requests = []
+                        direct_router._gas_price_cache.clear()
+                        direct_router._direct_decimals_cache.clear()
+
+                        def rpc(req):
+                            body = json.loads(req.content)
+                            if body["method"] == "eth_gasPrice":
+                                requests.append("gas")
+                                result = hex(10**9)
+                            else:
+                                tx, block = body["params"]
+                                self.assertEqual(block, "latest")
+                                selector = tx["data"][:10]
+                                requests.append(selector)
+                                data = bytes.fromhex(tx["data"][10:])
+                                if selector == "0x313ce567":
+                                    self.assertEqual(tx["to"], target)
+                                    raw = encode(["uint8"], [8])
+                                elif proto == "v2":
+                                    self.assertEqual(tx["to"].lower(), router)
+                                    self.assertEqual(selector, "0xd06ca61f")
+                                    amount, actual = decode(["uint256", "address[]"], data)
+                                    self.assertEqual(list(actual), path if amount == 123 else path[::-1])
+                                    raw = encode(["uint256[]"], [[amount] + ([1200] if multi else []) + [2000]])
+                                else:
+                                    self.assertEqual(tx["to"].lower(), direct_router._QUOTER_V2[chain].lower())
+                                    if multi:
+                                        self.assertEqual(selector, "0xcdca1753")
+                                        packed, amount = decode(["bytes", "uint256"], data)
+                                        expected = (pay[2:] + "0001f4" + wrapped[2:] + "000bb8" + target[2:]
+                                                    if amount == 123 else
+                                                    target[2:] + "000bb8" + wrapped[2:] + "0001f4" + pay[2:])
+                                        self.assertEqual(packed.hex(), expected)
+                                    else:
+                                        self.assertEqual(selector, "0xc6a5026a")
+                                        args, = decode(["(address,address,uint256,uint24,uint160)"], data)
+                                        a, b, amount, tier, limit = args
+                                        self.assertEqual((a, b), (pay, target) if amount == 123 else (target, pay))
+                                        self.assertEqual((tier, limit), (fee, 0))
+                                    raw = encode(["uint256"], [2000])
+                                result = "0x" + raw.hex()
+                            return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": result})
+
+                        cache = Mock()
+                        cache.get_best_bid.return_value = ("Gate", 700.0) if chain == 56 else None
+                        tag = f"dex:{dex}:{proto}:chain"
+                        with patch.object(direct_router.time, "time", return_value=1000), \
+                             patch.object(direct_router, "_find_v3_wrap_fee_async", return_value=500), \
+                             patch.object(direct_router, "_find_v3_wrap_fee", return_value=500):
+                            async with httpx.AsyncClient(transport=httpx.MockTransport(rpc)) as client:
+                                async def buy():
+                                    return await direct_router.quote_direct_buy_async(
+                                        client, "https://rpc.test", chain, tag, pool, pay, target, 123, wallet, 0.03,
+                                        pool_meta=meta, verified_proto=f"{dex}:{proto}", cex_cache=cache,
+                                    )
+
+                                q = await buy()
+                                self.assertIsNotNone(q)
+                                self.assertEqual(len(requests), 3)
+                                self.assertTrue(q["_direct"])
+                                self.assertEqual(q["action"]["toToken"], {"address": target, "decimals": 8})
+                                self.assertEqual(q["estimate"]["toAmount"], "2000")
+                                self.assertEqual(q["estimate"]["toAmountMin"], "1940")
+                                gas_limit = 280000 if proto == "v2" else 350000
+                                gas = gas_limit * 1e-9 * (700 if chain == 56 else 2500)
+                                self.assertEqual(q["estimate"]["gasCosts"], [{"amountUSD": f"{gas:.4f}"}])
+                                cache.get_best_bid.assert_called_once_with("BNB" if chain == 56 else "ETH")
+                                expected_tx = direct_router.build_direct_buy_tx(
+                                    None, chain, tag, pool, pay, target, 123, wallet, 1940, pool_meta=meta,
+                                )
+                                self.assertEqual(q["transactionRequest"], dict(expected_tx, chainId=chain))
+                                self.assertEqual(await buy(), q)
+                                self.assertEqual(len(requests), 4)
+                                sell = await direct_router.quote_direct_sell_async(
+                                    client, "https://rpc.test", chain, q["_direct_meta"], target, pay, 1940, 0.03,
+                                )
+                                self.assertEqual(len(requests), 5)
+                                self.assertEqual(sell, {"_direct": True, "estimate": {
+                                    "toAmount": "2000", "toAmountMin": "1940"}})
+
+    async def test_wrap_fee_retries_failures_and_caches_most_liquid_tier(self):
+        pools = {500: "0x" + "11" * 20, 2500: "0x" + "22" * 20}
+        lookup = AsyncMock(side_effect=lambda *args: pools.get(args[-1], direct_router._ZERO_ADDR))
+        read = AsyncMock(side_effect=TimeoutError)
+        args = (None, "rpc", 56, "pay", "wrapped")
+        with patch.object(direct_router, "_factory_pool_async", lookup), patch.object(direct_router, "_read_word", read):
+            self.assertIsNone(await direct_router._find_v3_wrap_fee_async(*args))
+            self.assertFalse(direct_router._wrap_fee_cache)
+            read.side_effect = lambda client, url, pool, selector, abi: 100 if pool == pools[2500] else 1
+            self.assertEqual(await direct_router._find_v3_wrap_fee_async(*args), 2500)
+            lookup.reset_mock()
+            read.reset_mock()
+            self.assertEqual(await direct_router._find_v3_wrap_fee_async(*args), 2500)
+            lookup.assert_not_awaited()
+            read.assert_not_awaited()
 
 
 class WatcherRegressionTests(unittest.IsolatedAsyncioTestCase):

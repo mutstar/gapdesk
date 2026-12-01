@@ -21,6 +21,7 @@ import httpx
 
 from .cex_cache import CexPriceCache, fetch_bitget_online_symbols, meets_volume_floor, select_reference_bid
 from .config import BotConfig, EVM_CHAINS, LIFI_DIAMOND, SUPPLY_LOOKBACK_BLOCKS, sanitize_text
+from .direct_router import quote_direct_buy_async, quote_direct_sell_async
 from .parser import SpikeAlert
 
 log = logging.getLogger(__name__)
@@ -631,6 +632,9 @@ async def fetch_lifi_quote(
     if r.status_code != 200:
         raise RuntimeError(f"LI.FI HTTP {r.status_code}")
     q = r.json()
+    # Direct-route markers are local provenance, never fields supplied by LI.FI.
+    q.pop("_direct", None)
+    q.pop("_direct_meta", None)
     validate_lifi_quote(
         q,
         from_chain_id=from_chain_id,
@@ -742,14 +746,29 @@ async def evaluate_alert(
     client = http_client or httpx.AsyncClient()
     try:
         buy_atomic = to_atomic(cfg.buy_usdc, pay_decimals)
-        buy_request = quote_fn(client, alert.chain_id, pay_token, alert.token_ca, buy_atomic, wallet_address, cfg.max_slippage)
+
+        async def _fetch_buy_quote():
+            if (cfg.direct_router_enabled and quote_fn is fetch_lifi_quote
+                    and alert.chain_id in (1, 56) and alert.pool_id):
+                direct = await quote_direct_buy_async(
+                    client, cfg.read_rpc(alert.chain_id), alert.chain_id, alert.dex_tag, alert.pool_id,
+                    pay_token, alert.token_ca, int(buy_atomic), wallet_address, cfg.max_slippage,
+                    cex_cache=cex_cache,
+                    pool_meta=(*alert.pool_tokens, alert.pool_fee) if alert.pool_tokens is not None else None,
+                    verified_proto=alert.verified_proto,
+                )
+                if direct is not None:
+                    return direct
+            return await quote_fn(client, alert.chain_id, pay_token, alert.token_ca, buy_atomic,
+                                  wallet_address, cfg.max_slippage)
+
         if supply_fn is None:
             supply_fn = partial(check_supply_inflation, rpc_url=cfg.read_rpc(alert.chain_id))
 
-        # Run totalSupply infinite-mint protection in BOTH normal and exploit modes (in parallel with buy_request).
+        # Check supply in parallel with the buy quote, including in exploit mode.
         checks: list[Any] = [
             supply_fn(client, alert.chain_id, alert.token_ca, cfg.max_supply_inflation_pct, state),
-            buy_request,
+            _fetch_buy_quote(),
         ]
         if not exploit_mode and cfg.min_pool_liquidity_usd > 0:
             checks.append(liquidity_fn(client, alert.chain_id, alert.token_ca, cfg.min_pool_liquidity_usd))
@@ -803,8 +822,18 @@ async def evaluate_alert(
                 )
             stage2_checks.append(cex_fn(client, alert.symbol, dex_buy_price_usd, cfg.min_cex_premium_pct))
         if not exploit_mode:
-            stage2_checks.insert(0, quote_fn(client, alert.chain_id, alert.token_ca, pay_token, str(token_min_out),
-                                             wallet_address, cfg.max_slippage))
+            async def _fetch_sell_quote():
+                if buy_q.get("_direct") and buy_q.get("_direct_meta") and quote_fn is fetch_lifi_quote:
+                    direct = await quote_direct_sell_async(
+                        client, cfg.read_rpc(alert.chain_id), alert.chain_id, buy_q["_direct_meta"],
+                        alert.token_ca, pay_token, token_min_out, cfg.max_slippage,
+                    )
+                    if direct is not None:
+                        return direct
+                return await quote_fn(client, alert.chain_id, alert.token_ca, pay_token, str(token_min_out),
+                                      wallet_address, cfg.max_slippage)
+
+            stage2_checks.insert(0, _fetch_sell_quote())
 
         results = await asyncio.gather(*stage2_checks, return_exceptions=True)
         cex = results if exploit_mode else results[1:]

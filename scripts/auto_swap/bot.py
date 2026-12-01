@@ -233,6 +233,7 @@ async def evaluate_and_execute_alert(
         rt = f"왕복 회수율 {(guard.roundtrip_ratio or 0) * 100:.1f}% · 예상 가스 ${guard.buy_gas_usd or 0:.2f}"
         if guard.exploit_mode:
             rt = f"{guard.reason} · 예상 가스 ${guard.buy_gas_usd or 0:.2f}"
+        rt += " · 경로 직통" if (guard.buy_quote or {}).get("_direct") else " · 경로 LI.FI"
         if guard.cex_venue and guard.cex_price is not None and guard.cex_premium_pct is not None:
             rt += f" · CEX {guard.cex_venue} ${guard.cex_price:.6f} ({guard.cex_premium_pct:+.1f}%)"
         if cancelled and not res.executed:
