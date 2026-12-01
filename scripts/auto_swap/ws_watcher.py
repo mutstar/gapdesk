@@ -557,9 +557,12 @@ async def watch_swaps(cfg, on_alert, *, cex_cache=None):
                             params = msg.json().get("params", {})
                             if params.get("subscription") != subscription:
                                 continue
+                            event = params.get("result")
+                            if not isinstance(event, dict):
+                                continue
                             delay = 2
                             try:
-                                await watcher.process(cid, params["result"], time.monotonic(), dispatch_async=True)
+                                await watcher.process(cid, event, time.monotonic(), dispatch_async=True)
                             except ValueError:
                                 # Ignore expected empty-reserve V2 Sync or zero-liquidity V3/V4 logs.
                                 continue

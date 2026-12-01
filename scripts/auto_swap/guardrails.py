@@ -19,7 +19,7 @@ from urllib.parse import quote
 
 import httpx
 
-from .cex_cache import CexPriceCache, select_reference_bid
+from .cex_cache import CexPriceCache, fetch_bitget_online_symbols, meets_volume_floor, select_reference_bid
 from .config import BotConfig, EVM_CHAINS, LIFI_DIAMOND, SUPPLY_LOOKBACK_BLOCKS, sanitize_text
 from .parser import SpikeAlert
 
@@ -465,15 +465,22 @@ async def _fetch_best_bid(
     preferred_venues: set[str] | None = None,
     venue_symbols: dict[str, str] | None = None,
     strict_preferred: bool = False,
+    min_volume_usd: float = 0.0,
+    *,
+    cache: CexPriceCache | None = None,
 ) -> tuple[str, float] | None:
+    volume_required = min_volume_usd > 0
+    ticker = "24hr" if volume_required else "bookTicker"
+    kucoin_endpoint = "stats" if volume_required else "orderbook/level1"
     tickers = (
-        ("Binance", "https://data-api.binance.vision/api/v3/ticker/bookTicker?symbol={}USDT", ("bidPrice",)),
-        ("OKX", "https://www.okx.com/api/v5/market/ticker?instId={}-USDT", ("data", 0, "bidPx")),
-        ("Bybit", "https://api.bybit.com/v5/market/tickers?category=spot&symbol={}USDT", ("result", "list", 0, "bid1Price")),
-        ("Gate", "https://api.gateio.ws/api/v4/spot/tickers?currency_pair={}_USDT", (0, "highest_bid")),
-        ("MEXC", "https://api.mexc.com/api/v3/ticker/bookTicker?symbol={}USDT", ("bidPrice",)),
-        ("Bitget", "https://api.bitget.com/api/v2/spot/market/ticker?symbol={}USDT", ("data", 0, "bidPr")),
-        ("KuCoin", "https://api.kucoin.com/api/v1/market/orderbook/level1?symbol={}-USDT", ("data", "bestBid")),
+        ("Binance", f"https://data-api.binance.vision/api/v3/ticker/{ticker}?symbol={{}}USDT", (), "bidPrice", "quoteVolume"),
+        ("OKX", "https://www.okx.com/api/v5/market/ticker?instId={}-USDT", ("data", 0), "bidPx", "volCcy24h"),
+        ("Bybit", "https://api.bybit.com/v5/market/tickers?category=spot&symbol={}USDT", ("result", "list", 0), "bid1Price", "turnover24h"),
+        ("Gate", "https://api.gateio.ws/api/v4/spot/tickers?currency_pair={}_USDT", (0,), "highest_bid", "quote_volume"),
+        ("MEXC", f"https://api.mexc.com/api/v3/ticker/{ticker}?symbol={{}}USDT", (), "bidPrice", "quoteVolume"),
+        ("Bitget", "https://api.bitget.com/api/v2/spot/market/ticker?symbol={}USDT", ("data", 0), "bidPr", "usdtVolume"),
+        ("KuCoin", f"https://api.kucoin.com/api/v1/market/{kucoin_endpoint}?symbol={{}}-USDT", ("data",),
+         "buy" if volume_required else "bestBid", "volValue"),
     )
     if venue_symbols is not None and preferred_venues is None:
         preferred_venues = set(venue_symbols)
@@ -481,18 +488,25 @@ async def _fetch_best_bid(
         tickers = tuple(t for t in tickers if t[0] in preferred_venues and
                         (venue_symbols is None or t[0] in venue_symbols))
 
-    async def fetch_bid(venue: str, url: str, path: tuple[str | int, ...]) -> float:
+    async def fetch_bid(venue: str, url: str, path: tuple[str | int, ...], bid_field: str, vol_field: str) -> float | None:
         sym = (venue_symbols or {}).get(venue, symbol).strip().upper()
         response = await client.get(url.format(quote(sym, safe="")), timeout=4.0)
         response.raise_for_status()
-        value = response.json()
+        row = response.json()
         for key in path:
-            value = value[key]
-        return float(value)
+            row = row[key]
+        if volume_required:
+            if not meets_volume_floor(row.get(vol_field), min_volume_usd):
+                return None
+            if venue == "Bitget":
+                online = await (cache.bitget_online_symbols(client) if cache else fetch_bitget_online_symbols(client))
+                if online is not None and f"{sym}USDT" not in online:
+                    return None
+        return float(row[bid_field])
 
     bids = await asyncio.gather(*(fetch_bid(*ticker) for ticker in tickers), return_exceptions=True)
     venue_bids: dict[str, float] = {}
-    for (venue, _, _), bid in zip(tickers, bids):
+    for (venue, *_), bid in zip(tickers, bids):
         if isinstance(bid, float) and math.isfinite(bid) and bid > 0:
             venue_bids[venue] = bid
     return select_reference_bid(venue_bids, preferred_venues, strict_preferred)
@@ -510,12 +524,14 @@ async def check_cex_reference(
     max_age_sec: float = 15.0,
     venue_symbols: dict[str, str] | None = None,
     strict_preferred: bool = False,
+    min_volume_usd: float = 0.0,
 ) -> tuple[str | None, str | None, float | None, float | None]:
-    if not force_live and cache is not None and cache.is_fresh(max_age_sec):
+    if not force_live and cache is not None and cache.min_volume_usd >= min_volume_usd and cache.is_fresh(max_age_sec):
         best = cache.get_best_bid(symbol, max_age_sec, preferred_venues,
                                   venue_symbols=venue_symbols, strict_preferred=strict_preferred)
     else:
-        best = await _fetch_best_bid(client, symbol, preferred_venues, venue_symbols, strict_preferred)
+        best = await _fetch_best_bid(client, symbol, preferred_venues, venue_symbols, strict_preferred,
+                                     min_volume_usd=min_volume_usd, cache=cache)
     if best is None:
         return "주요 CEX 미상장 토큰 (러그풀 방지)", None, None, None
     best_venue, best_bid = best
@@ -783,6 +799,7 @@ async def evaluate_alert(
                     strict_preferred=strict_preferred,
                     force_live=exploit_mode,
                     max_age_sec=cfg.cex_cache_max_age_sec,
+                    min_volume_usd=cfg.min_cex_volume_usd,
                 )
             stage2_checks.append(cex_fn(client, alert.symbol, dex_buy_price_usd, cfg.min_cex_premium_pct))
         if not exploit_mode:

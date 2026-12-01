@@ -436,10 +436,81 @@ class PreflightTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(select_reference_bid(bids), ("Gate", 1.0))
         self.assertIsNone(select_reference_bid(bids, preferred_venues={"KuCoin"}, strict_preferred=True))
 
+    def test_weeth_reference_uses_median_or_lower_bid_on_wide_spread(self):
+        bids = {"Bitget": 2567.85, "Gate": 1822.24, "MEXC": 1308.0}
+        self.assertEqual(select_reference_bid(bids), ("Gate", 1822.24))
+        del bids["MEXC"]
+        self.assertEqual(select_reference_bid(bids), ("Gate", 1822.24))
+
+    async def test_cache_excludes_zero_volume_and_halted_bitget_markets(self):
+        weeth = {"symbol": "WEETHUSDT", "bidPr": "2567.85", "usdtVolume": "0"}
+        active = {"symbol": "ETHUSDT", "bidPr": "1900", "usdtVolume": "50000"}
+        weeth_status = {"symbol": "WEETHUSDT", "status": "online"}
+        symbols = Mock(return_value={"data": [weeth_status, {"symbol": "ETHUSDT", "status": "online"}]})
+
+        def tickers(req):
+            if req.url.path == "/api/v2/spot/public/symbols":
+                return httpx.Response(200, json=symbols())
+            if req.url.path == "/api/v2/spot/market/tickers":
+                return httpx.Response(200, json={"data": [weeth, active]})
+            if req.url.host == "api.gateio.ws":
+                return httpx.Response(200, json=[{"currency_pair": "WEETH_USDT", "highest_bid": "1822.24",
+                                                  "quote_volume": "80000"}])
+            return httpx.Response(503)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(tickers)) as client:
+            cache = CexPriceCache(client=client, min_volume_usd=50000.0)
+            with patch("scripts.auto_swap.cex_cache.time") as clock:
+                clock.time.return_value = clock.monotonic.return_value = 100
+                await cache.refresh_once()
+                self.assertEqual(cache.venue_bids["WEETH"], {"Gate": 1822.24})
+                self.assertEqual(cache.get_best_bid("ETH"), ("Bitget", 1900.0))
+
+                weeth["usdtVolume"] = "90000"
+                await cache.refresh_once()
+                self.assertIn("Bitget", cache.venue_bids["WEETH"])
+                symbols.assert_called_once()
+
+                clock.time.return_value = clock.monotonic.return_value = 700
+                weeth_status["status"] = "halt"
+                active["usdtVolume"] = "0"
+                await cache.refresh_once()
+                self.assertEqual(cache.venue_bids["WEETH"], {"Gate": 1822.24})
+                self.assertIsNone(cache.get_best_bid("ETH"))
+
+    async def test_live_bid_requires_finite_24h_quote_volume(self):
+        for venue, path, wrap_row, bid, volume in (
+            ("Binance", "/api/v3/ticker/24hr", dict, "bidPrice", "quoteVolume"),
+            ("OKX", "/api/v5/market/ticker", lambda r: {"data": [r]}, "bidPx", "volCcy24h"),
+            ("Bybit", "/v5/market/tickers", lambda r: {"result": {"list": [r]}}, "bid1Price", "turnover24h"),
+            ("Gate", "/api/v4/spot/tickers", lambda r: [r], "highest_bid", "quote_volume"),
+            ("MEXC", "/api/v3/ticker/24hr", dict, "bidPrice", "quoteVolume"),
+            ("Bitget", "/api/v2/spot/market/ticker", lambda r: {"data": [r]}, "bidPr", "usdtVolume"),
+            ("KuCoin", "/api/v1/market/stats", lambda r: {"data": r}, "buy", "volValue"),
+        ):
+            row = {bid: "1.5"}
+
+            def ticker(req):
+                if req.url.path == "/api/v2/spot/public/symbols":
+                    return httpx.Response(200, json={"data": [{"symbol": "ACEUSDT", "status": "online"}]})
+                if req.url.path == path:
+                    return httpx.Response(200, json=wrap_row(row))
+                return httpx.Response(404)
+
+            async with httpx.AsyncClient(transport=httpx.MockTransport(ticker)) as client:
+                for value in (None, "0", "49999", "NaN", "Infinity", "50000"):
+                    with self.subTest(venue=venue, volume=value):
+                        if value is not None:
+                            row[volume] = value
+                        result = await guardrails._fetch_best_bid(
+                            client, "ACE", {venue}, strict_preferred=True, min_volume_usd=50000.0,
+                        )
+                        self.assertEqual(result, (venue, 1.5) if value == "50000" else None)
+
     async def test_cex_refresh_does_not_extend_failed_venues_ttl(self):
         def tickers(req):
             if req.url.host == "api.gateio.ws" and clock.monotonic() == 100:
-                return httpx.Response(200, json=[{"currency_pair": "ACE_USDT", "highest_bid": "1.5"}])
+                return httpx.Response(200, json=[{"currency_pair": "ACE_USDT", "highest_bid": "1.2"}])
             if req.url.host == "api.mexc.com":
                 return httpx.Response(200, json=[{"symbol": "ACEUSDT", "bidPrice": "1.0"}])
             return httpx.Response(503)
@@ -449,7 +520,7 @@ class PreflightTests(unittest.IsolatedAsyncioTestCase):
                 cache = CexPriceCache(client=client)
                 clock.monotonic.return_value = clock.time.return_value = 100
                 await cache.refresh_once()
-                self.assertEqual(cache.get_best_bid("ACE"), ("Gate", 1.5))
+                self.assertEqual(cache.get_best_bid("ACE"), ("Gate", 1.2))
                 clock.monotonic.return_value = clock.time.return_value = 116
                 await cache.refresh_once()
                 self.assertTrue(cache.is_fresh(15))
@@ -959,6 +1030,29 @@ class LedgerRecoveryTests(unittest.IsolatedAsyncioTestCase):
 class ExecutionAndRecoveryTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         executor._TX_COORDINATOR.reset()
+
+    async def test_execution_reports_and_logs_include_cex_reference(self):
+        alert = parse_ingchat_spike_message(REAL_ACE_MSG)[0]
+        guard = GuardrailResult(True, "ok", cex_venue="Gate", cex_price=1822.24, cex_premium_pct=13.7)
+        reference = " · CEX Gate $1822.240000 (+13.7%)"
+        for result in (
+            executor.ExecutionResult(False, True, "DRY-RUN"),
+            executor.ExecutionResult(False, False, "PENDING", pending=True),
+            executor.ExecutionResult(True, False, "EXECUTED", received_token_atomic=100),
+            executor.ExecutionResult(False, False, "FAILED"),
+        ):
+            with self.subTest(status=result.status), tempfile.TemporaryDirectory() as tmp:
+                cfg = BotConfig(1, "x", dry_run=result.dry_run)
+                state = RiskState(Path(tmp) / "state.json")
+                positions = PositionStore(Path(tmp) / "positions.json")
+                with patch.object(bot, "evaluate_alert", AsyncMock(return_value=guard)), \
+                     patch.object(bot, "execute_swap", AsyncMock(return_value=result)), \
+                     patch.object(bot, "_schedule_refuel"), patch.object(bot, "send_alert", new_callable=AsyncMock) as send, \
+                     self.assertLogs(bot.log, level="INFO") as logs:
+                    await bot.evaluate_and_execute_alert(alert, cfg, state, positions, None, AsyncMock(), None)
+                send.assert_awaited_once()
+                self.assertIn(reference, send.await_args.args[0])
+                self.assertTrue(any(reference in line for line in logs.output))
 
     async def test_ws_watcher_blocks_spoofed_pool_and_flashloan_intrablock_swing(self):
         fake_pool = "0x" + "de" * 20

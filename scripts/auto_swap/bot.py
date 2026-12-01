@@ -233,6 +233,8 @@ async def evaluate_and_execute_alert(
         rt = f"왕복 회수율 {(guard.roundtrip_ratio or 0) * 100:.1f}% · 예상 가스 ${guard.buy_gas_usd or 0:.2f}"
         if guard.exploit_mode:
             rt = f"{guard.reason} · 예상 가스 ${guard.buy_gas_usd or 0:.2f}"
+        if guard.cex_venue and guard.cex_price is not None and guard.cex_premium_pct is not None:
+            rt += f" · CEX {guard.cex_venue} ${guard.cex_price:.6f} ({guard.cex_premium_pct:+.1f}%)"
         if cancelled and not res.executed:
             raise asyncio.CancelledError
         if res.dry_run:
@@ -243,7 +245,7 @@ async def evaluate_and_execute_alert(
                     cfg, client, http_client,
                 )
         elif res.pending:
-            log.warning("PENDING TX %s (%s): %s", alert.symbol, alert.token_ca, res.explorer_url)
+            log.warning("PENDING TX %s (%s): %s · %s", alert.symbol, alert.token_ca, res.explorer_url, rt)
             if notify:
                 await send_alert(
                     format_report(
@@ -275,7 +277,7 @@ async def evaluate_and_execute_alert(
                 _schedule_refuel(cfg)
             if cancelled:
                 raise asyncio.CancelledError
-            log.info("EXECUTED %s (%s): %s", alert.symbol, alert.token_ca, res.explorer_url)
+            log.info("EXECUTED %s (%s): %s · %s", alert.symbol, alert.token_ca, res.explorer_url, rt)
             if notify:
                 summary = (
                     "🚨 해킹/초급락 패스트트랙 매수 완료 (자동 손절 꺼짐 · /sell 또는 CEX/브릿지 직접 청산)"
@@ -286,7 +288,7 @@ async def evaluate_and_execute_alert(
                     cfg, client, http_client,
                 )
         else:
-            log.warning("EXEC FAILED %s (%s): %s", alert.symbol, alert.token_ca, res.status)
+            log.warning("EXEC FAILED %s (%s): %s · %s", alert.symbol, alert.token_ca, res.status, rt)
             if notify:
                 await send_alert(
                     format_report(alert, "⚠️", f"실행 실패 — {res.status}", cfg, rt),
@@ -652,7 +654,7 @@ async def run(replay: int = 0) -> None:
             if positions.writes_blocked:
                 raise RuntimeError("포지션 파일을 안전하게 저장할 수 없어 실행을 중단합니다.")
         ca_cache = VerifiedCaCache(cfg.allowed_chains)
-        cache = CexPriceCache(client=http_client)
+        cache = CexPriceCache(client=http_client, min_volume_usd=cfg.min_cex_volume_usd)
         # Warm both caches in parallel before accepting alerts.
         await asyncio.gather(ca_cache.refresh_once(http_client), cache.refresh_once(), return_exceptions=True)
         await reconcile_pending_txs(cfg, state, positions, client, http_client)

@@ -199,6 +199,7 @@ class BotConfig:
     min_pool_liquidity_usd: float = 20000.0
     require_cex_listing: bool = True
     min_cex_premium_pct: float = 10.0
+    min_cex_volume_usd: float = 50000.0
     gas_multiplier: float = 1.5
     rpc_overrides: dict[int, str] = field(default_factory=dict)
     tx_rpc_overrides: dict[int, str] = field(default_factory=lambda: {1: FLASHBOTS_FAST_RPC})
@@ -263,6 +264,7 @@ class BotConfig:
             require_cex_listing=os.getenv("AUTO_SWAP_REQUIRE_CEX", "1") != "0",
             require_verified_ca=os.getenv("AUTO_SWAP_REQUIRE_VERIFIED_CA", "1") != "0",
             min_cex_premium_pct=float(os.getenv("AUTO_SWAP_MIN_CEX_PREMIUM_PCT", "10")),
+            min_cex_volume_usd=float(os.getenv("AUTO_SWAP_MIN_CEX_VOLUME_USD", "50000")),
             allowed_windows=windows,
             allowed_chains=chains,
             max_slippage=float(os.getenv("AUTO_SWAP_MAX_SLIPPAGE", "0.02")),
