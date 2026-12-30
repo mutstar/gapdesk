@@ -1667,6 +1667,106 @@ class ExecutionAndRecoveryTests(unittest.IsolatedAsyncioTestCase):
                  ))):
                 await bot.evaluate_and_execute_alert(alert, cfg, state, positions, None, AsyncMock(), None, notify=True)
             send_mock.assert_awaited_once()
+            report_msg = send_mock.await_args.args[0]
+            self.assertIn(f"Pool: `{dust_pool}`", report_msg)
+            self.assertIn(f"[DexScreener (해당 풀)](https://dexscreener.com/bsc/{dust_pool})", report_msg)
+            self.assertIn(f"[전체 풀](https://dexscreener.com/bsc/{token})", report_msg)
+
+            # 5) Unlisted CEX tokens (e.g., delisted MATIC/UST) and low-liquidity pool blocks do NOT spam Telegram.
+            send_mock.reset_mock()
+            for silent_reason in (
+                "주요 CEX 미상장 토큰 (러그풀 방지)",
+                "풀 유동성 부족 (해당 풀 $810 < $20,000)",
+                "허용 구간 외 (60min not in ('1min',))",
+            ):
+                bot._BLOCK_ALERT_COOLDOWN.clear()
+                with patch("scripts.auto_swap.bot.send_alert", send_mock), \
+                     patch("scripts.auto_swap.bot.evaluate_alert", AsyncMock(return_value=GuardrailResult(
+                         False, silent_reason
+                     ))):
+                    await bot.evaluate_and_execute_alert(
+                        alert, cfg, state, positions, None, AsyncMock(), None, notify=True
+                    )
+                send_mock.assert_not_awaited()
+
+            # 6) Security-significant blocks (e.g., infinite-mint totalSupply spike) still notify Telegram!
+            bot._BLOCK_ALERT_COOLDOWN.clear()
+            arb_alert = SpikeAlert("ARBTOK", -65.0, "1min", "dex:uniswap:v3:arb", "arb", 42161, 0.5, token, real_pool)
+            with patch("scripts.auto_swap.bot.send_alert", send_mock), \
+                 patch("scripts.auto_swap.bot.evaluate_alert", AsyncMock(return_value=GuardrailResult(
+                     False, "무한 발행(totalSupply) 의심 (+55.00% 급증)"
+                 ))):
+                await bot.evaluate_and_execute_alert(
+                    arb_alert, cfg, state, positions, None, AsyncMock(), None, notify=True
+                )
+            send_mock.assert_awaited_once()
+            self.assertIn(f"https://dexscreener.com/arbitrum/{real_pool}", send_mock.await_args.args[0])
+
+    async def test_pool_specific_liquidity_rejects_dust_pool_despite_zombie_sibling_pool(self):
+        ust_ca = "0x23396cf899ca06c4472205fc903bdb4de249d6fc"
+        dust_pool = "0x348e414212e99fab834df43155947a2d6eba70f9"
+        zombie_pool = "0x05faf555522fa3f93959f86b41a3808666093210"
+        wbnb = "0xbb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c"
+
+        def transport(req: httpx.Request):
+            path = req.url.path
+            if path == f"/latest/dex/pairs/bsc/{dust_pool}":
+                return httpx.Response(200, json={
+                    "pairs": [{
+                        "chainId": "bsc",
+                        "pairAddress": "0x348e414212e99fAb834DF43155947a2D6ebA70f9",
+                        "baseToken": {"address": ust_ca},
+                        "quoteToken": {"address": wbnb},
+                        "liquidity": {"usd": 809.54},
+                    }],
+                })
+            if path == f"/latest/dex/pairs/bsc/{zombie_pool}":
+                # Mismatched token CA inside spoofed pool_id must be rejected!
+                return httpx.Response(200, json={
+                    "pairs": [{
+                        "chainId": "bsc",
+                        "pairAddress": zombie_pool,
+                        "baseToken": {"address": "0x" + "99" * 20},
+                        "quoteToken": {"address": wbnb},
+                        "liquidity": {"usd": 103919.15},
+                    }],
+                })
+            if path == f"/latest/dex/tokens/{ust_ca}":
+                return httpx.Response(200, json={
+                    "pairs": [
+                        {"chainId": "bsc", "pairAddress": zombie_pool, "liquidity": {"usd": 103919.15}},
+                        {"chainId": "bsc", "pairAddress": dust_pool, "liquidity": {"usd": 809.54}},
+                    ],
+                })
+            return httpx.Response(404)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
+            # 1) Pool-specific check catches $810 dust pool instead of $103K zombie sibling pool!
+            err, liq = await check_pool_liquidity(client, 56, ust_ca, 20000.0, pool_id=dust_pool)
+            self.assertEqual((err, liq), ("풀 유동성 부족 (해당 풀 $810 < $20,000)", 809.54))
+
+            # 2) Spoofed pool_id belonging to a different token fails closed at $0!
+            err2, liq2 = await check_pool_liquidity(client, 56, ust_ca, 20000.0, pool_id=zombie_pool)
+            self.assertEqual((err2, liq2), ("풀 유동성 부족 (해당 풀 $0 < $20,000)", 0.0))
+
+            # 3) Malformed pool_id fails closed without making HTTP requests!
+            err3, liq3 = await check_pool_liquidity(client, 56, ust_ca, 20000.0, pool_id="../bad")
+            self.assertIn("유효하지 않은 풀 ID", err3 or "")
+            self.assertIsNone(liq3)
+
+            # 4) evaluate_alert passes alert.pool_id into default check_pool_liquidity automatically!
+            alert = SpikeAlert("UST", -55.0, "1min", "dex:pancakeswap:v2:bsc", "bsc", 56, 0.01, ust_ca, dust_pool)
+            with tempfile.TemporaryDirectory() as tmp:
+                cfg = BotConfig(1, "x", require_verified_ca=False, state_file=Path(tmp) / "s.json")
+                res = await evaluate_alert(
+                    alert, cfg, RiskState(cfg.state_file), http_client=client,
+                    quote_fn=AsyncMock(return_value=fake_quote(str(100 * 10**18), decimals=18)),
+                    supply_fn=AsyncMock(return_value=None),
+                    cex_fn=AsyncMock(return_value=(None, "Gate", 1.0, 50.0)),
+                )
+            self.assertFalse(res.ok)
+            self.assertEqual(res.reason, "풀 유동성 부족 (해당 풀 $810 < $20,000)")
+            self.assertEqual(res.pool_liquidity_usd, 809.54)
 
 
 if __name__ == "__main__":

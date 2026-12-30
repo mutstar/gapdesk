@@ -31,7 +31,7 @@ from .executor import (
     sell_position,
     wallet_address_from_key,
 )
-from .guardrails import RiskState, evaluate_alert
+from .guardrails import DEXSCREENER_CHAINS, POOL_ID_RE, GuardrailResult, RiskState, evaluate_alert
 from .parser import SpikeAlert, parse_ingchat_spike_message
 from .positions import Position, PositionStore, decide_exit
 from .ws_watcher import watch_swaps
@@ -43,6 +43,28 @@ log = logging.getLogger("auto-swap")
 _BLOCK_ALERT_COOLDOWN: dict[tuple[int, str], float] = {}
 _PENDING_WARNED_AT: dict[str, float] = {}
 _REFUEL_TASKS: set[asyncio.Task] = set()
+_SILENT_BLOCK_PREFIXES = (
+    "미검증/사칭 CA",
+    "주요 CEX 미상장 토큰",
+    "풀 유동성 부족",
+    "허용 구간 외",
+    "하락폭 미달",
+    "미지원 체인",
+    "기준 스테이블코인 자체는 스왑 제외",
+)
+
+
+def should_notify_block(guard: GuardrailResult) -> bool:
+    """Return True only for actionable or security-significant guardrail blocks."""
+    if guard.reason.startswith(_SILENT_BLOCK_PREFIXES):
+        return False
+    if (
+        guard.reason.startswith("CEX 대비 할인율 부족")
+        and guard.cex_premium_pct is not None
+        and guard.cex_premium_pct <= 0.0
+    ):
+        return False
+    return True
 
 
 async def send_alert(
@@ -83,15 +105,25 @@ def format_report(alert: SpikeAlert, status_icon: str, summary: str, cfg: BotCon
     chain = EVM_CHAINS.get(alert.chain_id)
     chain_name = chain.name if chain else alert.chain_slug
     mode = "DRY-RUN" if cfg.dry_run else "LIVE"
-    dex_slug = "ethereum" if alert.chain_id == 1 else alert.chain_slug
+    dex_slug = DEXSCREENER_CHAINS.get(alert.chain_id, "ethereum" if alert.chain_id == 1 else alert.chain_slug)
+    raw_pool = (alert.pool_id or "").strip().lower()
+    has_valid_pool = bool(raw_pool and POOL_ID_RE.fullmatch(raw_pool))
     lines = [
         f"{status_icon} *[PekoGap · {mode}]*",
         f"*{alert.symbol}* | `{alert.change_pct:.2f}%` ({alert.window})",
         f"체인/DEX: `{chain_name}` · `{alert.dex_tag}`",
         f"CA: `{alert.token_ca}`",
-        f"결과: {summary}",
-        f"[DexScreener](https://dexscreener.com/{dex_slug}/{alert.token_ca})",
     ]
+    if has_valid_pool:
+        lines.append(f"Pool: `{raw_pool}`")
+    lines.append(f"결과: {summary}")
+    if has_valid_pool:
+        lines.append(
+            f"[DexScreener (해당 풀)](https://dexscreener.com/{dex_slug}/{raw_pool})"
+            f" · [전체 풀](https://dexscreener.com/{dex_slug}/{alert.token_ca})"
+        )
+    else:
+        lines.append(f"[DexScreener](https://dexscreener.com/{dex_slug}/{alert.token_ca})")
     if extra:
         lines.append(extra)
     return "\n".join(lines)
@@ -185,13 +217,7 @@ async def evaluate_and_execute_alert(
         )
         if not guard.ok:
             log.info("BLOCKED %s (%s %s): %s", alert.symbol, alert.chain_slug, alert.token_ca, guard.reason)
-            is_unverified_ca = guard.reason.startswith("미검증/사칭 CA")
-            is_no_discount_dust = (
-                guard.reason.startswith("CEX 대비 할인율 부족")
-                and guard.cex_premium_pct is not None
-                and guard.cex_premium_pct <= 0.0
-            )
-            if notify and not is_unverified_ca and not is_no_discount_dust:
+            if notify and should_notify_block(guard):
                 bkey = (alert.chain_id, alert.token_ca)
                 now_mono = time.monotonic()
                 if len(_BLOCK_ALERT_COOLDOWN) > 1000:

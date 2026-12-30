@@ -6,6 +6,7 @@ import json
 import logging
 import math
 import os
+import re
 import tempfile
 import time
 from dataclasses import dataclass, replace
@@ -28,6 +29,7 @@ log = logging.getLogger(__name__)
 _HEAD_BLOCK_CACHE: dict[int, tuple[int, float]] = {}
 _DECIMALS_CACHE: dict[tuple[int, str], int] = {}
 PROBE_ADDRESS = "0x0000000000000000000000000000000000000001"
+POOL_ID_RE = re.compile(r"^0x(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
 DEXSCREENER_CHAINS = {
     1: "ethereum", 56: "bsc", 8453: "base", 42161: "arbitrum", 10: "optimism",
     137: "polygon", 43114: "avalanche", 59144: "linea",
@@ -441,22 +443,50 @@ async def check_supply_inflation(
 
 
 async def check_pool_liquidity(
-    client: httpx.AsyncClient, chain_id: int, token_ca: str, min_liq_usd: float,
+    client: httpx.AsyncClient,
+    chain_id: int,
+    token_ca: str,
+    min_liq_usd: float,
+    pool_id: str | None = None,
 ) -> tuple[str | None, float | None]:
+    raw_pool = (pool_id or "").strip()
+    if raw_pool and not POOL_ID_RE.fullmatch(raw_pool):
+        return "유효하지 않은 풀 ID 형식", None
+    pid = raw_pool.lower()
+    ca = token_ca.strip().lower()
     try:
         chain = DEXSCREENER_CHAINS[chain_id]
-        response = await client.get(f"https://api.dexscreener.com/latest/dex/tokens/{token_ca}", timeout=5.0)
+        url = (
+            f"https://api.dexscreener.com/latest/dex/pairs/{chain}/{pid}"
+            if pid
+            else f"https://api.dexscreener.com/latest/dex/tokens/{ca}"
+        )
+        response = await client.get(url, timeout=5.0)
         response.raise_for_status()
+        body = response.json()
+        pairs = body.get("pairs")
+        if not isinstance(pairs, list):
+            single = body.get("pair")
+            pairs = [single] if isinstance(single, dict) else []
         max_liq = 0.0
-        for pair in response.json().get("pairs") or []:
-            if pair.get("chainId") == chain:
-                liquidity = float((pair.get("liquidity") or {}).get("usd") or 0)
-                if math.isfinite(liquidity):
-                    max_liq = max(max_liq, liquidity)
+        for pair in pairs:
+            if not isinstance(pair, dict) or pair.get("chainId") != chain:
+                continue
+            if pid:
+                if str(pair.get("pairAddress") or "").lower() != pid:
+                    continue
+                base_addr = str((pair.get("baseToken") or {}).get("address") or "").lower()
+                quote_addr = str((pair.get("quoteToken") or {}).get("address") or "").lower()
+                if ca not in (base_addr, quote_addr):
+                    continue
+            liquidity = float((pair.get("liquidity") or {}).get("usd") or 0)
+            if math.isfinite(liquidity) and liquidity > 0:
+                max_liq = max(max_liq, liquidity)
     except (httpx.HTTPError, OSError, KeyError, ValueError, TypeError, AttributeError, OverflowError) as exc:
         return f"유동성 조회 실패 ({sanitize_text(str(exc))})", None
     if max_liq < min_liq_usd:
-        return f"풀 유동성 부족 (${max_liq:,.0f} < ${min_liq_usd:,.0f})", max_liq
+        label = f"해당 풀 ${max_liq:,.0f}" if pid else f"${max_liq:,.0f}"
+        return f"풀 유동성 부족 ({label} < ${min_liq_usd:,.0f})", max_liq
     return None, max_liq
 
 
@@ -771,7 +801,15 @@ async def evaluate_alert(
             _fetch_buy_quote(),
         ]
         if not exploit_mode and cfg.min_pool_liquidity_usd > 0:
-            checks.append(liquidity_fn(client, alert.chain_id, alert.token_ca, cfg.min_pool_liquidity_usd))
+            if liquidity_fn is check_pool_liquidity:
+                checks.append(
+                    liquidity_fn(
+                        client, alert.chain_id, alert.token_ca, cfg.min_pool_liquidity_usd,
+                        pool_id=alert.pool_id,
+                    )
+                )
+            else:
+                checks.append(liquidity_fn(client, alert.chain_id, alert.token_ca, cfg.min_pool_liquidity_usd))
         supply_err, buy_q, *liquidity = await asyncio.gather(*checks, return_exceptions=True)
 
         if isinstance(supply_err, BaseException):
